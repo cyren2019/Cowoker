@@ -1,0 +1,586 @@
+import {
+  BadRequestException,
+  Body,
+  ConflictException,
+  Controller,
+  ForbiddenException,
+  Get,
+  Inject,
+  Injectable,
+  Module,
+  NotFoundException,
+  OnApplicationBootstrap,
+  OnModuleDestroy,
+  Param,
+  Post,
+  Req,
+} from '@nestjs/common';
+import { randomUUID } from 'node:crypto';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+import { Pool } from 'pg';
+import { AuditService } from './audit';
+import type { Account } from './auth';
+import { PG_POOL } from './db';
+import {
+  applyEvent,
+  createRun,
+  EngineError,
+  type RunEvent,
+  type RunState,
+} from './engine';
+import {
+  DATA_DIR,
+  ProjectService,
+  ProjectsModule,
+  validateGraph,
+  type Graph,
+  type GraphNode,
+} from './projects';
+
+interface RunRecord {
+  id: string;
+  project_id: string;
+  pipeline_version_id: string;
+  status: string;
+  version: string | number;
+  state: RunState;
+  pipeline: Graph;
+  created_by: string;
+  created_at: string;
+}
+
+const CONTROL_EVENTS = new Set([
+  'run.pause',
+  'run.resume',
+  'run.cancel',
+  'node.retry',
+  'decision.addRound',
+]);
+
+@Injectable()
+export class RunService {
+  constructor(
+    @Inject(PG_POOL) private readonly pool: Pool,
+    private readonly projects: ProjectService,
+    private readonly audit: AuditService,
+  ) {}
+
+  async load(runId: string): Promise<RunRecord> {
+    const { rows } = await this.pool.query('select * from runs where id = $1', [runId]);
+    if (!rows[0]) throw new NotFoundException('运行不存在');
+    return rows[0] as RunRecord;
+  }
+
+  private present(run: RunRecord): any {
+    const state = run.state;
+    return {
+      id: run.id,
+      projectId: run.project_id,
+      pipelineVersionId: run.pipeline_version_id,
+      status: state.status,
+      version: Number(run.version),
+      round: state.round,
+      state,
+      pipeline: run.pipeline,
+      createdBy: run.created_by,
+      createdAt: run.created_at,
+    };
+  }
+
+  private async validateRunInput(projectId: string, graph: Graph): Promise<void> {
+    const humanNodes = graph.nodes.filter((node) => node.type === 'human');
+    const unassigned = humanNodes.filter(
+      (node) => typeof node.assigneeId !== 'string' || !node.assigneeId,
+    );
+    if (unassigned.length) {
+      throw new BadRequestException(
+        `人工节点必须先派工：${unassigned.map((node) => node.id).join('、')}`,
+      );
+    }
+
+    const assignees = [
+      ...new Set(humanNodes.map((node) => node.assigneeId as string)),
+    ];
+    if (assignees.length) {
+      const { rows } = await this.pool.query(
+        'select account_id from project_members where project_id = $1 and account_id = any($2::text[])',
+        [projectId, assignees],
+      );
+      const allowed = new Set(rows.map((row) => row.account_id));
+      const invalid = assignees.filter((id) => !allowed.has(id));
+      if (invalid.length) {
+        throw new BadRequestException(`承担者不是项目成员：${invalid.join('、')}`);
+      }
+    }
+
+    const cardVersionIds = [
+      ...new Set(
+        graph.nodes
+          .map((node) => node.roleCardVersionId)
+          .filter((id): id is string => typeof id === 'string' && id.length > 0),
+      ),
+    ];
+    if (cardVersionIds.length) {
+      const { rows } = await this.pool.query(
+        'select id from role_card_versions where id = any($1::text[])',
+        [cardVersionIds],
+      );
+      const existing = new Set(rows.map((row) => row.id));
+      const missing = cardVersionIds.filter((id) => !existing.has(id));
+      if (missing.length) {
+        throw new BadRequestException(`角色卡版本不存在：${missing.join('、')}`);
+      }
+    }
+  }
+
+  async create(account: Account, projectId: string): Promise<any> {
+    const project = await this.projects.access(account, projectId, true);
+    const graph = validateGraph(project.draft_graph);
+    await this.validateRunInput(projectId, graph);
+
+    const runId = randomUUID();
+    const pipelineVersionId = randomUUID();
+    const state = createRun({ runId, projectId, pipeline: graph });
+    const client = await this.pool.connect();
+    let version = 0;
+    try {
+      await client.query('begin');
+      const active = await client.query(
+        "select 1 from runs where project_id = $1 and status in ('running','paused','awaiting_decision') limit 1",
+        [projectId],
+      );
+      if (active.rowCount) throw new ConflictException('该项目已有活跃运行');
+
+      const versionRows = await client.query(
+        'select coalesce(max(version), 0) + 1 as version from pipeline_versions where project_id = $1',
+        [projectId],
+      );
+      version = Number(versionRows.rows[0].version);
+      await client.query(
+        `insert into pipeline_versions (id, project_id, version, graph, created_by)
+         values ($1,$2,$3,$4,$5)`,
+        [pipelineVersionId, projectId, version, JSON.stringify(graph), account.id],
+      );
+      await client.query(
+        `insert into runs
+          (id, project_id, pipeline_version_id, status, version, state, pipeline, created_by)
+         values ($1,$2,$3,$4,0,$5,$6,$7)`,
+        [
+          runId,
+          projectId,
+          pipelineVersionId,
+          state.status,
+          JSON.stringify(state),
+          JSON.stringify(graph),
+          account.id,
+        ],
+      );
+      await client.query('commit');
+    } catch (error: any) {
+      try {
+        await client.query('rollback');
+      } catch {}
+      if (error instanceof ConflictException) throw error;
+      if (error?.code === '23505') {
+        throw new ConflictException('该项目已有活跃运行或流水线版本冲突，请重试');
+      }
+      throw error;
+    } finally {
+      client.release();
+    }
+
+    await this.audit.record(account, 'run.create', runId, { projectId, version });
+    return this.present(await this.load(runId));
+  }
+
+  async get(account: Account, runId: string): Promise<any> {
+    const run = await this.load(runId);
+    await this.projects.access(account, run.project_id);
+    return this.present(run);
+  }
+
+  async list(account: Account, projectId: string): Promise<any[]> {
+    await this.projects.access(account, projectId);
+    const { rows } = await this.pool.query(
+      'select id, state, created_at, created_by from runs where project_id = $1 order by created_at desc',
+      [projectId],
+    );
+    return rows.map((row) => ({
+      id: row.id,
+      status: row.state.status,
+      round: row.state.round,
+      createdAt: row.created_at,
+      createdBy: row.created_by,
+    }));
+  }
+
+  async events(account: Account, runId: string): Promise<any[]> {
+    const run = await this.load(runId);
+    await this.projects.access(account, run.project_id);
+    const { rows } = await this.pool.query(
+      'select seq, payload, created_at from run_events where run_id = $1 order by seq',
+      [runId],
+    );
+    return rows.map((row) => ({
+      seq: Number(row.seq),
+      createdAt: row.created_at,
+      event: row.payload,
+    }));
+  }
+
+  async append(
+    account: Account,
+    runId: string,
+    event: Partial<RunEvent> & { type?: string },
+  ): Promise<{ state: RunState }> {
+    const run = await this.load(runId);
+    await this.projects.access(account, run.project_id, true);
+    if (!event?.type) throw new BadRequestException('event.type required');
+    if (!CONTROL_EVENTS.has(event.type)) {
+      throw new BadRequestException(`该事件不能通过接口提交：${event.type}`);
+    }
+
+    const before = event.nodeId
+      ? run.state.nodes[event.nodeId]?.status
+      : run.state.status;
+    const payload = {
+      ...event,
+      id: typeof event.id === 'string' && event.id ? event.id : randomUUID(),
+    } as RunEvent;
+
+    const state = await this.applyWithRetry(runId, payload);
+    await this.audit.record(account, 'run.event', runId, {
+      type: payload.type,
+      nodeId: payload.nodeId,
+      before,
+      after: payload.nodeId ? state.nodes[payload.nodeId]?.status : state.status,
+    });
+    return { state };
+  }
+
+  async appendSystem(runId: string, event: Partial<RunEvent> & { type: string }): Promise<RunState> {
+    const before = await this.load(runId);
+    const payload = {
+      ...event,
+      id: typeof event.id === 'string' && event.id ? event.id : randomUUID(),
+    } as RunEvent;
+    const state = await this.applyWithRetry(runId, payload);
+    await this.audit
+      .record(null, 'run.event', runId, {
+        type: payload.type,
+        nodeId: payload.nodeId,
+        source: 'system',
+        before: payload.nodeId
+          ? before.state.nodes[payload.nodeId]?.status
+          : before.state.status,
+        after: payload.nodeId ? state.nodes[payload.nodeId]?.status : state.status,
+      })
+      .catch((error) => console.error('[audit] system event:', error));
+    return state;
+  }
+
+  private async applyWithRetry(runId: string, event: RunEvent): Promise<RunState> {
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      const client = await this.pool.connect();
+      try {
+        const { rows } = await client.query('select state, version from runs where id = $1', [
+          runId,
+        ]);
+        const run = rows[0];
+        if (!run) throw new NotFoundException('运行不存在');
+
+        const current = run.state as RunState;
+        if (current.appliedEvents.includes(event.id)) return current;
+
+        const next = applyEvent(current, event);
+        await client.query('begin');
+
+        const inserted = await client.query(
+          `insert into run_events (run_id, event_id, payload)
+           values ($1,$2,$3)
+           on conflict do nothing
+           returning seq`,
+          [runId, event.id, JSON.stringify(event)],
+        );
+        if (inserted.rowCount === 0) {
+          await client.query('rollback');
+          continue;
+        }
+
+        const updated = await client.query(
+          `update runs
+              set state = $1, status = $2, version = version + 1
+            where id = $3 and version = $4`,
+          [JSON.stringify(next), next.status, runId, Number(run.version)],
+        );
+        if (updated.rowCount === 0) {
+          await client.query('rollback');
+          continue;
+        }
+
+        await client.query('commit');
+        return next;
+      } catch (error) {
+        try { await client.query('rollback'); } catch {}
+        if (error instanceof EngineError) throw new BadRequestException(error.message);
+        throw error;
+      } finally {
+        client.release();
+      }
+    }
+    throw new Error(`too many retries for event ${event.id}`);
+  }
+
+  async humanAction(
+    account: Account,
+    runId: string,
+    nodeId: string,
+    action: 'start' | 'submit',
+    note = '',
+  ): Promise<{ state: RunState }> {
+    const run = await this.load(runId);
+    await this.projects.access(account, run.project_id);
+
+    const graphNode = (run.pipeline.nodes as GraphNode[]).find((node) => node.id === nodeId);
+    if (!graphNode || graphNode.type !== 'human') {
+      throw new BadRequestException('不是人工节点');
+    }
+    if (graphNode.assigneeId !== account.id) {
+      throw new ForbiddenException('只有该节点的承担者可以开始或提交');
+    }
+
+    const before = run.state.nodes[nodeId]?.status;
+    let state = run.state;
+    if (action === 'start') {
+      if (state.nodes[nodeId]?.status === 'running') return { state };
+      if (state.nodes[nodeId]?.status !== 'ready') {
+        throw new BadRequestException('节点当前不可开始');
+      }
+      try {
+        state = await this.applyWithRetry(runId, {
+          id: randomUUID(),
+          type: 'node.start',
+          nodeId,
+        });
+      } catch (error) {
+        const latest = await this.load(runId);
+        if (latest.state.nodes[nodeId]?.status === 'running') return { state: latest.state };
+        throw error;
+      }
+    } else {
+      if (state.nodes[nodeId]?.status === 'done') return { state };
+      if (state.nodes[nodeId]?.status === 'ready') {
+        state = await this.applyWithRetry(runId, {
+          id: randomUUID(),
+          type: 'node.start',
+          nodeId,
+        });
+      }
+      if (state.nodes[nodeId]?.status !== 'running') {
+        throw new BadRequestException('节点当前不可提交');
+      }
+      try {
+        state = await this.applyWithRetry(runId, {
+          id: randomUUID(),
+          type: 'node.done',
+          nodeId,
+          note,
+        });
+      } catch (error) {
+        const latest = await this.load(runId);
+        if (latest.state.nodes[nodeId]?.status === 'done') return { state: latest.state };
+        throw error;
+      }
+    }
+
+    await this.audit.record(account, `run.node.${action}`, runId, {
+      nodeId,
+      note,
+      before,
+      after: state.nodes[nodeId]?.status,
+    });
+    return { state };
+  }
+}
+
+@Controller()
+export class RunsController {
+  constructor(private readonly runs: RunService) {}
+
+  @Get('projects/:projectId/runs')
+  list(
+    @Req() request: { account: Account },
+    @Param('projectId') projectId: string,
+  ): Promise<any[]> {
+    return this.runs.list(request.account, projectId);
+  }
+
+  @Post('projects/:projectId/runs')
+  create(
+    @Req() request: { account: Account },
+    @Param('projectId') projectId: string,
+  ): Promise<any> {
+    return this.runs.create(request.account, projectId);
+  }
+
+  @Get('runs/:id')
+  get(@Req() request: { account: Account }, @Param('id') id: string): Promise<any> {
+    return this.runs.get(request.account, id);
+  }
+
+  @Get('runs/:id/events')
+  events(@Req() request: { account: Account }, @Param('id') id: string): Promise<any[]> {
+    return this.runs.events(request.account, id);
+  }
+
+  @Post('runs/:id/events')
+  append(
+    @Req() request: { account: Account },
+    @Param('id') id: string,
+    @Body() body: Partial<RunEvent> & { type?: string },
+  ): Promise<{ state: RunState }> {
+    return this.runs.append(request.account, id, body);
+  }
+
+  @Post('runs/:id/nodes/:nodeId/start')
+  start(
+    @Req() request: { account: Account },
+    @Param('id') id: string,
+    @Param('nodeId') nodeId: string,
+  ): Promise<{ state: RunState }> {
+    return this.runs.humanAction(request.account, id, nodeId, 'start');
+  }
+
+  @Post('runs/:id/nodes/:nodeId/submit')
+  submit(
+    @Req() request: { account: Account },
+    @Param('id') id: string,
+    @Param('nodeId') nodeId: string,
+    @Body() body: { note?: string },
+  ): Promise<{ state: RunState }> {
+    return this.runs.humanAction(request.account, id, nodeId, 'submit', body?.note ?? '');
+  }
+}
+
+@Injectable()
+export class RunCoordinator implements OnApplicationBootstrap, OnModuleDestroy {
+  private timer?: NodeJS.Timeout;
+  private readonly inFlight = new Set<string>();
+
+  constructor(
+    @Inject(PG_POOL) private readonly pool: Pool,
+    private readonly runs: RunService,
+  ) {}
+
+  async onApplicationBootstrap(): Promise<void> {
+    await this.recover();
+    this.timer = setInterval(() => {
+      this.tick().catch((error) => console.error('[coordinator] tick:', error));
+    }, 1200);
+  }
+
+  onModuleDestroy(): void {
+    if (this.timer) clearInterval(this.timer);
+  }
+
+  private async recover(): Promise<void> {
+    const { rows } = await this.pool.query(
+      "select id, state from runs where status in ('running','paused')",
+    );
+    for (const row of rows) {
+      const state = row.state as RunState;
+      for (const node of Object.values(state.nodes)) {
+        if (node.status !== 'running' || node.type !== 'agent') continue;
+        try {
+          await this.runs.appendSystem(row.id, {
+            type: 'node.fail',
+            nodeId: node.id,
+            error: 'orchestrator restarted while the node was running',
+          });
+          await this.runs.appendSystem(row.id, {
+            type: 'node.retry',
+            nodeId: node.id,
+          });
+          console.log(`[coordinator] requeued interrupted agent node ${node.id} of run ${row.id}`);
+        } catch (error) {
+          console.error('[coordinator] recover:', error);
+        }
+      }
+    }
+  }
+
+  private async tick(): Promise<void> {
+    const { rows } = await this.pool.query("select id from runs where status = 'running'");
+    for (const row of rows) {
+      const run = await this.runs.load(row.id);
+      for (const node of Object.values(run.state.nodes)) {
+        if (node.status !== 'ready' || node.type !== 'agent') continue;
+        const key = `${row.id}:${node.id}`;
+        if (this.inFlight.has(key)) continue;
+
+        this.inFlight.add(key);
+        const graphNode = (run.pipeline.nodes as GraphNode[]).find((item) => item.id === node.id);
+        this.execute(run.id, run.project_id, node.id, graphNode?.name ?? node.id)
+          .catch((error) => console.error('[coordinator] execute:', error))
+          .finally(() => this.inFlight.delete(key));
+      }
+    }
+  }
+
+  private async execute(
+    runId: string,
+    projectId: string,
+    nodeId: string,
+    nodeName: string,
+  ): Promise<void> {
+    try {
+      await this.runs.appendSystem(runId, { type: 'node.start', nodeId });
+    } catch (error) {
+      // Another worker or a concurrent transition may already own this node.
+      console.error('[coordinator] start:', error);
+      return;
+    }
+
+    try {
+      const dir = path.join(DATA_DIR, 'projects', projectId, 'nodes', nodeId);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(
+        path.join(dir, 'agent-output.md'),
+        `# ${nodeName}\n\nFake harness output at ${new Date().toISOString()}\n`,
+        'utf8',
+      );
+      const configuredDelay = Number(process.env.FAKE_HARNESS_DELAY_MS ?? 800);
+      const delay =
+        Number.isFinite(configuredDelay) && configuredDelay >= 0 ? configuredDelay : 800;
+      await new Promise((resolve) => setTimeout(resolve, delay));
+      await this.runs.appendSystem(runId, {
+        type: 'node.done',
+        nodeId,
+        note: 'fake harness completed',
+      });
+    } catch (error) {
+      console.error('[coordinator] execute:', error);
+      try {
+        const current = await this.runs.load(runId);
+        if (current.state.nodes[nodeId]?.status === 'running') {
+          await this.runs.appendSystem(runId, {
+            type: 'node.fail',
+            nodeId,
+            error: error instanceof Error ? error.message : 'execution failed',
+          });
+        }
+      } catch (failure) {
+        console.error('[coordinator] fail:', failure);
+      }
+    }
+  }
+}
+
+@Module({
+  imports: [ProjectsModule],
+  controllers: [RunsController],
+  providers: [RunService, RunCoordinator],
+  exports: [RunService],
+})
+export class RunsModule {}

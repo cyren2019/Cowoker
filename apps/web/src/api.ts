@@ -1,0 +1,88 @@
+import type {
+  Account,
+  FileEntry,
+  Graph,
+  Project,
+  RoleCard,
+  Run,
+} from './types';
+
+async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
+  const response = await fetch(`/api${path}`, {
+    credentials: 'include',
+    ...options,
+    headers: {
+      'content-type': 'application/json',
+      ...(options.headers ?? {}),
+    },
+  });
+
+  if (!response.ok) {
+    let message: string | string[] = response.statusText;
+    try {
+      const body = await response.json();
+      message = body.message ?? message;
+    } catch {
+      // keep status text
+    }
+    throw new Error(Array.isArray(message) ? message.join('，') : String(message));
+  }
+
+  if (response.status === 204) return undefined as T;
+  return (await response.json()) as T;
+}
+
+export const api = {
+  me: () => request<Account>('/auth/me'),
+  login: (username: string, password: string) =>
+    request<Account>('/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ username, password }),
+    }),
+  logout: () => request<{ ok: true }>('/auth/logout', { method: 'POST' }),
+
+  projects: () => request<Project[]>('/projects'),
+  project: (id: string) => request<Project>(`/projects/${id}`),
+  createProject: (body: { name: string; description: string }) =>
+    request<Project>('/projects', { method: 'POST', body: JSON.stringify(body) }),
+  pipeline: (projectId: string) =>
+    request<{ graph: Graph }>(`/projects/${projectId}/pipeline`),
+  savePipeline: (projectId: string, graph: Graph) =>
+    request<{ graph: Graph }>(`/projects/${projectId}/pipeline`, {
+      method: 'PUT',
+      body: JSON.stringify({ graph }),
+    }),
+  addMember: (projectId: string, username: string) =>
+    request<Project>(`/projects/${projectId}/members`, {
+      method: 'POST',
+      body: JSON.stringify({ username }),
+    }),
+
+  roleCards: () => request<RoleCard[]>('/role-cards'),
+  createRoleCard: (body: unknown) =>
+    request<RoleCard>('/role-cards', { method: 'POST', body: JSON.stringify(body) }),
+
+  runs: (projectId: string) => request<any[]>(`/projects/${projectId}/runs`),
+  createRun: (projectId: string) =>
+    request<Run>(`/projects/${projectId}/runs`, { method: 'POST' }),
+  run: (runId: string) => request<Run>(`/runs/${runId}`),
+  startNode: (runId: string, nodeId: string) =>
+    request<{ state: any }>(`/runs/${runId}/nodes/${nodeId}/start`, { method: 'POST' }),
+  submitNode: (runId: string, nodeId: string, note: string) =>
+    request<{ state: any }>(`/runs/${runId}/nodes/${nodeId}/submit`, {
+      method: 'POST',
+      body: JSON.stringify({ note }),
+    }),
+
+  files: (projectId: string, nodeId: string) =>
+    request<{ files: FileEntry[] }>(`/projects/${projectId}/nodes/${nodeId}/files`),
+  readFile: (projectId: string, nodeId: string, filePath: string) =>
+    request<{ path: string; content: string }>(
+      `/projects/${projectId}/nodes/${nodeId}/file?path=${encodeURIComponent(filePath)}`,
+    ),
+  writeFile: (projectId: string, nodeId: string, filePath: string, content: string) =>
+    request<{ ok: true }>(`/projects/${projectId}/nodes/${nodeId}/file`, {
+      method: 'PUT',
+      body: JSON.stringify({ path: filePath, content }),
+    }),
+};

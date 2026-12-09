@@ -1,0 +1,113 @@
+export interface Account {
+  id: string;
+  username: string;
+  displayName: string;
+  isAdmin: boolean;
+}
+
+export interface Member {
+  accountId: string;
+  role: string;
+  username: string;
+  displayName: string;
+}
+
+export interface Project {
+  id: string;
+  name: string;
+  description: string;
+  ownerId: string;
+  owner_name?: string;
+  member_count?: number;
+  status: string;
+  createdAt?: string;
+  members?: Member[];
+}
+
+export interface RoleCardVersion {
+  id: string;
+  version: number;
+  goal: string;
+  process: string;
+  inputs: string;
+  outputs: string;
+  agentProfile: {
+    harness?: string;
+    model?: string;
+    prompt?: string;
+    [key: string]: unknown;
+  } | null;
+}
+
+export interface RoleCard {
+  id: string;
+  name: string;
+  currentVersion: number;
+  version: RoleCardVersion;
+}
+
+export type NodeType = 'agent' | 'human' | 'tool' | 'branch';
+
+export interface GraphNode {
+  id: string;
+  type: NodeType;
+  name?: string;
+  deps?: string[];
+  branches?: string[];
+  position?: { x: number; y: number };
+  roleCardVersionId?: string | null;
+  assigneeId?: string | null;
+  deadline?: string | null;
+  [key: string]: unknown;
+}
+
+export interface Graph {
+  nodes: GraphNode[];
+}
+
+export type NodeStatus =
+  | 'blocked'
+  | 'ready'
+  | 'running'
+  | 'waiting_external'
+  | 'done'
+  | 'failed'
+  | 'skipped'
+  | 'cancelled';
+
+export interface RunStateNode {
+  id: string;
+  type: string;
+  status: NodeStatus;
+  round: number;
+  selected: string | null;
+  error?: string;
+}
+
+export interface RunState {
+  runId: string;
+  projectId: string;
+  status: string;
+  round: number;
+  nodes: Record<string, RunStateNode>;
+  returns: unknown[];
+  pendingReturn: unknown;
+}
+
+export interface Run {
+  id: string;
+  projectId: string;
+  pipelineVersionId: string;
+  status: string;
+  version: number;
+  round: number;
+  state: RunState;
+  pipeline: Graph;
+  createdBy: string;
+  createdAt: string;
+}
+
+export interface FileEntry {
+  path: string;
+  size: number;
+}

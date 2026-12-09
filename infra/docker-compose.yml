@@ -1,0 +1,67 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: cowoker
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?请在 infra/.env 中设置 POSTGRES_PASSWORD}
+      POSTGRES_DB: cowoker
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - cowoker-pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U cowoker -d cowoker"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+  api:
+    build:
+      context: ../apps/api
+      dockerfile: Dockerfile
+    environment:
+      DATABASE_URL: postgres://cowoker:${POSTGRES_PASSWORD:?请在 infra/.env 中设置 POSTGRES_PASSWORD}@postgres:5432/cowoker
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?请在 infra/.env 中设置 ADMIN_PASSWORD}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      FAKE_HARNESS_DELAY_MS: ${FAKE_HARNESS_DELAY_MS:-800}
+      DATA_DIR: /data
+      PORT: 3001
+    volumes:
+      - cowoker-data:/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:3001:3001"
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "node -e \"fetch('http://127.0.0.1:3001/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\"",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 10s
+    restart: unless-stopped
+
+  web:
+    build:
+      context: ../apps/web
+      dockerfile: Dockerfile
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "8080:80"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1/ >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+    restart: unless-stopped
+
+volumes:
+  cowoker-pg:
+  cowoker-data:

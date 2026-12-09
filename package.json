@@ -1,0 +1,19 @@
+{
+  "name": "cowoker",
+  "private": true,
+  "workspaces": [
+    "apps/*"
+  ],
+  "scripts": {
+    "build": "npm run build --workspaces --if-present",
+    "test": "npm run test --workspaces --if-present",
+    "dev:api": "npm --workspace @cowoker/api run dev",
+    "dev:web": "npm --workspace @cowoker/web run dev",
+    "smoke": "node scripts/smoke-m1.mjs",
+    "up": "docker compose -f infra/docker-compose.yml up --build",
+    "down": "docker compose -f infra/docker-compose.yml down"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.2"
+  }
+}

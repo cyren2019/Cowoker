@@ -1,0 +1,199 @@
+#!/usr/bin/env node
+// M1 纵向切片冒烟：登录 → 建项目 → 存流水线 → 运行 → 假 agent → 人工提交 → 工作区文件
+const BASE = process.env.API_BASE ?? 'http://127.0.0.1:3001/api';
+const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD;
+if (!ADMIN_PASSWORD) {
+  console.error('请设置 ADMIN_PASSWORD（与 API 部署环境一致）后再运行冒烟。');
+  process.exit(1);
+}
+let cookie = '';
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function request(method, path, body, options = {}) {
+  const headers = {};
+  if (body !== undefined) headers['content-type'] = 'application/json';
+  if (options.auth !== false && cookie) headers.cookie = cookie;
+
+  const response = await fetch(BASE + path, {
+    method,
+    headers,
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const setCookies = response.headers.getSetCookie?.() ?? [];
+  if (setCookies.length) cookie = setCookies.map((item) => item.split(';')[0]).join('; ');
+  const text = await response.text();
+  let data = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    data = text;
+  }
+  return { status: response.status, data };
+}
+
+let failures = 0;
+function check(condition, message) {
+  if (condition) {
+    console.log(`PASS ${message}`);
+  } else {
+    failures += 1;
+    console.error(`FAIL ${message}`);
+  }
+}
+
+async function main() {
+  const anonymous = await request('GET', '/projects', undefined, { auth: false });
+  check(anonymous.status === 401, '未登录访问被拒绝 (401)');
+
+  const login = await request(
+    'POST',
+    '/auth/login',
+    { username: 'admin', password: ADMIN_PASSWORD },
+    { auth: false },
+  );
+  check(login.status === 200 || login.status === 201, `登录成功 (${login.status})`);
+  check(login.data?.username === 'admin', '登录返回管理员账号');
+  const adminId = login.data?.id;
+
+  const me = await request('GET', '/auth/me');
+  check(me.status === 200 && me.data?.isAdmin === true, '会话 cookie 有效');
+
+  const project = await request('POST', '/projects', {
+    name: `M1 冒烟 ${new Date().toISOString()}`,
+    description: 'smoke',
+  });
+  check(project.status === 201, `创建项目 (${project.status})`);
+  const projectId = project.data?.id;
+  check(Boolean(projectId), '项目 id 返回');
+
+  const graph = {
+    nodes: [
+      { id: 'draft', type: 'agent', name: '初稿', deps: [], position: { x: 0, y: 0 } },
+      {
+        id: 'plan',
+        type: 'human',
+        name: '需求',
+        deps: ['draft'],
+        assigneeId: adminId,
+        position: { x: 0, y: 120 },
+      },
+      { id: 'build', type: 'agent', name: '编码', deps: ['plan'], position: { x: 0, y: 240 } },
+    ],
+  };
+  const saved = await request('PUT', `/projects/${projectId}/pipeline`, { graph });
+  check(saved.status === 200, `保存流水线 (${saved.status})`);
+
+  const cyclicProject = await request('POST', '/projects', { name: `M1 环校验 ${Date.now()}` });
+  const cyclic = await request('PUT', `/projects/${cyclicProject.data?.id}/pipeline`, {
+    graph: {
+      nodes: [
+        { id: 'a', type: 'human', deps: ['b'] },
+        { id: 'b', type: 'human', deps: ['a'] },
+      ],
+    },
+  });
+  check(cyclic.status === 400, '环依赖被拒绝 (400)');
+
+  const run = await request('POST', `/projects/${projectId}/runs`);
+  check(run.status === 201 || run.status === 200, `创建运行 (${run.status})`);
+  const runId = run.data?.id;
+  check(run.data?.state?.nodes?.draft?.status === 'ready', '根智能体节点就绪');
+
+  const conflict = await request('POST', `/projects/${projectId}/runs`);
+  check(conflict.status === 409, '同项目并发运行被拒绝 (409)');
+
+  const injection = await request('POST', `/runs/${runId}/events`, {
+    type: 'node.done',
+    nodeId: 'plan',
+  });
+  check(injection.status === 400, '通用事件接口拒绝节点生命周期事件 (400)');
+
+  let current = run.data.state;
+  for (let attempt = 0; attempt < 40; attempt += 1) {
+    const fetched = await request('GET', `/runs/${runId}`);
+    current = fetched.data?.state ?? current;
+    if (current.nodes?.draft?.status === 'done' && current.nodes?.plan?.status === 'ready') break;
+    await sleep(500);
+  }
+  check(current.nodes?.draft?.status === 'done', '根智能体节点自动完成');
+  check(current.nodes?.plan?.status === 'ready', '下游人工节点就绪');
+
+  const started = await request('POST', `/runs/${runId}/nodes/plan/start`);
+  check(started.data?.state?.nodes?.plan?.status === 'running', '人工节点开始');
+
+  const submitted = await request('POST', `/runs/${runId}/nodes/plan/submit`, { note: '需求已确认' });
+  check(submitted.data?.state?.nodes?.plan?.status === 'done', '人工节点提交完成');
+  check(submitted.data?.state?.nodes?.build?.status === 'ready', '下游 agent 节点就绪');
+
+  current = submitted.data.state;
+  for (let attempt = 0; attempt < 40; attempt += 1) {
+    const fetched = await request('GET', `/runs/${runId}`);
+    current = fetched.data?.state ?? current;
+    if (current.nodes?.build?.status === 'done' && current.status === 'completed') break;
+    await sleep(500);
+  }
+  check(current.nodes?.build?.status === 'done', '第二个智能体节点自动完成');
+  check(current.status === 'completed', '运行完成');
+
+  const files = await request('GET', `/projects/${projectId}/nodes/build/files`);
+  const outputFile = files.data?.files?.find((file) => file.path === 'agent-output.md');
+  check(Boolean(outputFile), 'agent 工作目录生成 agent-output.md');
+
+  const output = await request(
+    'GET',
+    `/projects/${projectId}/nodes/build/file?path=${encodeURIComponent('agent-output.md')}`,
+  );
+  check(output.data?.content?.includes('# 编码'), '工作区可读取 agent 交付物');
+
+  const agentWrite = await request('PUT', `/projects/${projectId}/nodes/build/file`, {
+    path: 'agent-output.md',
+    content: '人工覆盖\n',
+  });
+  check(agentWrite.status === 403, '智能体节点目录不可写 (403)');
+
+  const written = await request('PUT', `/projects/${projectId}/nodes/plan/file`, {
+    path: 'notes/plan.md',
+    content: '人工补充说明\n',
+  });
+  check(written.status === 200, '人工节点工作区可写入文件');
+
+  const missing = await request(
+    'GET',
+    `/projects/${projectId}/nodes/plan/file?path=${encodeURIComponent('missing.md')}`,
+  );
+  check(missing.status === 404, '读取不存在的文件返回 404');
+
+  const escape = await request(
+    'GET',
+    `/projects/${projectId}/nodes/build/file?path=${encodeURIComponent('../../../secret')}`,
+  );
+  check(escape.status === 400, '路径越界被拒绝 (400)');
+
+  const events = await request('GET', `/runs/${runId}/events`);
+  check(Array.isArray(events.data) && events.data.length >= 6, `运行事件完整 (${events.data?.length ?? 0})`);
+
+  const throttleUser = `throttle-${Date.now()}`;
+  let lastStatus = 0;
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    const failed = await request(
+      'POST',
+      '/auth/login',
+      { username: throttleUser, password: 'wrong-password' },
+      { auth: false },
+    );
+    lastStatus = failed.status;
+  }
+  check(lastStatus === 429, '连续失败登录被限流 (429)');
+
+  const list = await request('GET', '/projects');
+  check(list.data?.some((item) => item.id === projectId), '项目列表包含新项目');
+
+  console.log(failures === 0 ? '\nSMOKE OK' : `\nSMOKE FAILED (${failures})`);
+  process.exit(failures === 0 ? 0 : 1);
+}
+
+main().catch((error) => {
+  console.error('SMOKE ERROR', error);
+  process.exit(1);
+});

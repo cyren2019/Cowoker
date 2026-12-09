@@ -1,0 +1,340 @@
+import {
+  BadRequestException,
+  Body,
+  Controller,
+  ForbiddenException,
+  Get,
+  Inject,
+  Injectable,
+  Module,
+  NotFoundException,
+  Param,
+  Patch,
+  Post,
+  Put,
+  Req,
+} from '@nestjs/common';
+import { randomUUID } from 'node:crypto';
+import { mkdirSync } from 'node:fs';
+import path from 'node:path';
+import { Pool } from 'pg';
+import { AuditService } from './audit';
+import type { Account } from './auth';
+import { PG_POOL } from './db';
+
+export const DATA_DIR = process.env.DATA_DIR ?? path.join(process.cwd(), 'data');
+
+export interface GraphNode {
+  id: string;
+  type: string;
+  deps?: string[];
+  branches?: string[];
+  name?: string;
+  position?: { x: number; y: number };
+  roleCardVersionId?: string | null;
+  assigneeId?: string | null;
+  deadline?: string | null;
+  [key: string]: unknown;
+}
+
+export interface Graph {
+  nodes: GraphNode[];
+}
+
+const NODE_TYPES = new Set(['agent', 'human', 'tool', 'branch']);
+
+export function validateGraph(input: unknown): Graph {
+  const graph = input as Graph;
+  if (!graph || !Array.isArray(graph.nodes) || graph.nodes.length === 0) {
+    throw new BadRequestException('流水线至少需要一个节点');
+  }
+
+  const ids = new Set<string>();
+  for (const node of graph.nodes) {
+    if (!node || typeof node.id !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(node.id)) {
+      throw new BadRequestException('节点 id 非法');
+    }
+    if (ids.has(node.id)) throw new BadRequestException(`节点 id 重复：${node.id}`);
+    if (!NODE_TYPES.has(node.type)) throw new BadRequestException(`未知节点类型：${node.type}`);
+    ids.add(node.id);
+  }
+
+  for (const node of graph.nodes) {
+    const deps = node.deps ?? [];
+    for (const dep of deps) {
+      if (!ids.has(dep)) throw new BadRequestException(`节点 ${node.id} 依赖不存在：${dep}`);
+      if (dep === node.id) throw new BadRequestException(`节点 ${node.id} 不能依赖自己`);
+    }
+
+    if (node.type === 'branch') {
+      if (!node.branches || node.branches.length < 2) {
+        throw new BadRequestException(`判断节点 ${node.id} 至少需要两个分支`);
+      }
+      for (const target of node.branches) {
+        const targetNode = graph.nodes.find((item) => item.id === target);
+        if (!targetNode) throw new BadRequestException(`分支目标不存在：${target}`);
+        if (!(targetNode.deps ?? []).includes(node.id) || (targetNode.deps ?? []).length !== 1) {
+          throw new BadRequestException(`分支目标 ${target} 必须只依赖 ${node.id}`);
+        }
+      }
+    } else if (node.branches?.length) {
+      throw new BadRequestException(`非判断节点 ${node.id} 不能有分支`);
+    }
+  }
+
+  const visiting = new Set<string>();
+  const visited = new Set<string>();
+  const visit = (id: string): void => {
+    if (visiting.has(id)) throw new BadRequestException('流水线存在环');
+    if (visited.has(id)) return;
+    visiting.add(id);
+    for (const dep of graph.nodes.find((item) => item.id === id)?.deps ?? []) visit(dep);
+    visiting.delete(id);
+    visited.add(id);
+  };
+  for (const node of graph.nodes) visit(node.id);
+
+  return {
+    nodes: graph.nodes.map((node) => ({
+      ...node,
+      deps: node.deps ?? [],
+      branches: node.branches ?? [],
+    })),
+  };
+}
+
+@Injectable()
+export class ProjectService {
+  constructor(
+    @Inject(PG_POOL) private readonly pool: Pool,
+    private readonly audit: AuditService,
+  ) {}
+
+  async access(account: Account, projectId: string, write = false): Promise<any> {
+    const { rows } = await this.pool.query('select * from projects where id = $1', [projectId]);
+    const project = rows[0];
+    if (!project) throw new NotFoundException('项目不存在');
+    if (account.isAdmin) return project;
+
+    const member = await this.pool.query(
+      'select role from project_members where project_id = $1 and account_id = $2',
+      [projectId, account.id],
+    );
+    if (!member.rows[0]) throw new ForbiddenException('无权访问该项目');
+    if (write && member.rows[0].role !== 'owner') {
+      throw new ForbiddenException('需要项目负责人权限');
+    }
+    return project;
+  }
+
+  async list(account: Account): Promise<any[]> {
+    const { rows } = await this.pool.query(
+      `select p.id, p.name, p.description, p.owner_id, p.status, p.created_at,
+              a.display_name as owner_name,
+              (select count(*)::int from project_members m2 where m2.project_id = p.id) as member_count
+         from projects p
+         join accounts a on a.id = p.owner_id
+        where ($1::boolean) or exists (
+          select 1 from project_members m
+           where m.project_id = p.id and m.account_id = $2
+        )
+        order by p.created_at desc`,
+      [account.isAdmin, account.id],
+    );
+    return rows;
+  }
+
+  async create(account: Account, body: { name?: string; description?: string }): Promise<any> {
+    const name = (body?.name ?? '').trim();
+    if (!name) throw new BadRequestException('项目名称不能为空');
+
+    const id = randomUUID();
+    await this.pool.query(
+      'insert into projects (id, name, description, owner_id) values ($1,$2,$3,$4)',
+      [id, name, body?.description ?? '', account.id],
+    );
+    await this.pool.query(
+      'insert into project_members (project_id, account_id, role) values ($1,$2,$3)',
+      [id, account.id, 'owner'],
+    );
+    mkdirSync(path.join(DATA_DIR, 'projects', id), { recursive: true });
+    await this.audit.record(account, 'project.create', id, { name });
+    return this.detail(account, id);
+  }
+
+  async detail(account: Account, projectId: string): Promise<any> {
+    const project = await this.access(account, projectId);
+    const members = await this.pool.query(
+      `select m.account_id, m.role, a.username, a.display_name
+         from project_members m
+         join accounts a on a.id = m.account_id
+        where m.project_id = $1
+        order by m.role desc, a.display_name`,
+      [projectId],
+    );
+    return {
+      id: project.id,
+      name: project.name,
+      description: project.description,
+      ownerId: project.owner_id,
+      status: project.status,
+      createdAt: project.created_at,
+      members: members.rows.map((row) => ({
+        accountId: row.account_id,
+        role: row.role,
+        username: row.username,
+        displayName: row.display_name,
+      })),
+    };
+  }
+
+  async update(
+    account: Account,
+    projectId: string,
+    body: { name?: string; description?: string },
+  ): Promise<any> {
+    await this.access(account, projectId, true);
+    await this.pool.query(
+      'update projects set name = coalesce($2::text, name), description = coalesce($3::text, description) where id = $1',
+      [
+        projectId,
+        body?.name?.trim() || null,
+        typeof body?.description === 'string' ? body.description : null,
+      ],
+    );
+    await this.audit.record(account, 'project.update', projectId, body);
+    return this.detail(account, projectId);
+  }
+
+  async pipeline(account: Account, projectId: string): Promise<{ graph: Graph }> {
+    const project = await this.access(account, projectId);
+    return { graph: project.draft_graph ?? { nodes: [] } };
+  }
+
+  async savePipeline(
+    account: Account,
+    projectId: string,
+    body: { graph?: unknown },
+  ): Promise<{ graph: Graph }> {
+    await this.access(account, projectId, true);
+    const graph = validateGraph(body?.graph);
+
+    await this.pool.query('update projects set draft_graph = $2 where id = $1', [
+      projectId,
+      JSON.stringify(graph),
+    ]);
+    await this.pool.query('delete from project_nodes where project_id = $1', [projectId]);
+    for (const node of graph.nodes) {
+      const dir = path.join(DATA_DIR, 'projects', projectId, 'nodes', node.id);
+      mkdirSync(dir, { recursive: true });
+      await this.pool.query(
+        'insert into project_nodes (project_id, node_id, type, name, dir) values ($1,$2,$3,$4,$5)',
+        [projectId, node.id, node.type, node.name ?? node.id, dir],
+      );
+    }
+
+    await this.audit.record(account, 'pipeline.save', projectId, { nodes: graph.nodes.length });
+    return { graph };
+  }
+
+  async addMember(
+    account: Account,
+    projectId: string,
+    body: { username?: string },
+  ): Promise<any> {
+    await this.access(account, projectId, true);
+    const username = (body?.username ?? '').trim();
+    if (!username) throw new BadRequestException('用户名不能为空');
+
+    const { rows } = await this.pool.query(
+      'select id from accounts where username = $1 and status = $2',
+      [username, 'active'],
+    );
+    const target = rows[0];
+    if (!target) throw new NotFoundException('账号不存在');
+
+    await this.pool.query(
+      'insert into project_members (project_id, account_id, role) values ($1,$2,$3) on conflict do nothing',
+      [projectId, target.id, 'member'],
+    );
+    await this.audit.record(account, 'project.member.add', projectId, { username });
+    return this.detail(account, projectId);
+  }
+}
+
+@Controller('projects')
+export class ProjectsController {
+  constructor(private readonly projects: ProjectService) {}
+
+  @Get()
+  list(@Req() request: { account: Account }): Promise<any[]> {
+    return this.projects.list(request.account);
+  }
+
+  @Post()
+  create(
+    @Req() request: { account: Account },
+    @Body() body: { name?: string; description?: string },
+  ): Promise<any> {
+    return this.projects.create(request.account, body);
+  }
+
+  @Get(':id')
+  detail(
+    @Req() request: { account: Account },
+    @Param('id') id: string,
+  ): Promise<any> {
+    return this.projects.detail(request.account, id);
+  }
+
+  @Patch(':id')
+  update(
+    @Req() request: { account: Account },
+    @Param('id') id: string,
+    @Body() body: { name?: string; description?: string },
+  ): Promise<any> {
+    return this.projects.update(request.account, id, body);
+  }
+
+  @Get(':id/pipeline')
+  pipeline(
+    @Req() request: { account: Account },
+    @Param('id') id: string,
+  ): Promise<{ graph: Graph }> {
+    return this.projects.pipeline(request.account, id);
+  }
+
+  @Put(':id/pipeline')
+  savePipeline(
+    @Req() request: { account: Account },
+    @Param('id') id: string,
+    @Body() body: { graph?: unknown },
+  ): Promise<{ graph: Graph }> {
+    return this.projects.savePipeline(request.account, id, body);
+  }
+
+  @Get(':id/members')
+  async members(
+    @Req() request: { account: Account },
+    @Param('id') id: string,
+  ): Promise<any[]> {
+    const project = await this.projects.detail(request.account, id);
+    return project.members;
+  }
+
+  @Post(':id/members')
+  addMember(
+    @Req() request: { account: Account },
+    @Param('id') id: string,
+    @Body() body: { username?: string },
+  ): Promise<any> {
+    return this.projects.addMember(request.account, id, body);
+  }
+}
+
+@Module({
+  controllers: [ProjectsController],
+  providers: [ProjectService],
+  exports: [ProjectService],
+})
+export class ProjectsModule {}
