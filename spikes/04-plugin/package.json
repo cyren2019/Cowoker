@@ -1,0 +1,8 @@
+{
+  "name": "cowoker-spike-plugin",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node src/run-spike.mjs"
+  }
+}

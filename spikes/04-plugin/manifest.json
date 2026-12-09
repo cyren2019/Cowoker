@@ -1,0 +1,35 @@
+{
+  "id": "spike.tools",
+  "name": "Spike Tools",
+  "version": "1.0.0",
+  "operations": [
+    {
+      "id": "subprocess",
+      "name": "Subprocess demo",
+      "executor": {
+        "type": "subprocess",
+        "command": "node",
+        "args": ["runner.mjs"],
+        "timeoutSeconds": 5
+      },
+      "artifacts": [
+        { "name": "summary", "path": "results/summary.json", "required": true }
+      ],
+      "secrets": ["PLUGIN_TOKEN"]
+    },
+    {
+      "id": "http",
+      "name": "HTTP demo",
+      "executor": {
+        "type": "http",
+        "endpoint": "http://127.0.0.1:19090/run",
+        "pollIntervalMs": 150,
+        "timeoutSeconds": 5
+      },
+      "artifacts": [
+        { "name": "report", "path": "results/report.json", "required": true }
+      ],
+      "secrets": ["PLUGIN_TOKEN"]
+    }
+  ]
+}

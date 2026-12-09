@@ -9,7 +9,7 @@ M0 只回答“架构是否成立”，不追求可用产品。四个 spike 各�
 | 01 | ACP 适配器 | **PASS（有约束）**，见 [01-acp/RESULT.md](01-acp/RESULT.md) |
 | 02 | 每节点 code-server | 脚本已写；阻塞：本机无 Docker |
 | 03 | Postgres 状态机与恢复 | 待做 |
-| 04 | 工具插件执行器 | 待做 |
+| 04 | 工具插件执行器 | **PASS 6/6**，见 [04-plugin/RESULT.md](04-plugin/RESULT.md) |
 
 ## 环境事实
 

@@ -450,6 +450,7 @@ permissions:
 - 一个工具节点只绑定一个 operation。
 - 子进程执行器把产物直接写到节点目录；HTTP 执行器返回可下载 URL，平台校验哈希后落盘。
 - 异步：`accepted + jobId`；平台轮询；超时或取消都进审计。
+- M0 实测（spike 04）：subprocess/HTTP、202+poll、超时/取消、SHA-256、路径 jail、密钥注入均通过；子进程 stdout 必须是单个 JSON，日志走 stderr。
 
 ### 10.3 ACP 能力期望
 
