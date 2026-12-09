@@ -2,7 +2,7 @@
 set -euo pipefail
 
 N="${1:-1}"
-IMAGE="${CODE_SERVER_IMAGE:-codercom/code-server:latest}"
+IMAGE="${CODE_SERVER_IMAGE:-codercom/code-server:4.149.1}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORK="$ROOT/workspace"
 

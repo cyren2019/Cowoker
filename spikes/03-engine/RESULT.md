@@ -1,8 +1,8 @@
-# Spike 03 结论 — 运行状态机（纯逻辑）
+# Spike 03 结论 — 运行状态机
 
 日期：2026-12-10
-范围：只验证 reducer 语义，不接数据库
-结果：**PASS 13/13**
+范围：纯 reducer + Postgres 事务/并发/恢复
+结果：**纯逻辑 PASS 13/13 + Postgres PASS 5/5**
 
 ## 覆盖
 
@@ -35,9 +35,33 @@
 - 单活跃运行需要在 Postgres 上加项目级唯一约束（或事务检查）。
 - 退回前“停止运行中的后代”由编排器先发 `node.stop`，再发退回事件；reducer 会拒绝带 running 后代的退回。
 
+## Postgres 部分
+
+环境：Postgres 17.12（`postgres:17-alpine`，WSL Docker）；Windows Node 24 通过 `127.0.0.1:15432` 连接。
+结果：**PASS 5/5**
+
+| 用例 | 结果 |
+|---|---|
+| 单活跃运行 | partial unique index 拒绝同项目第二个活跃 run；取消后可再建 |
+| 乐观并发 | 两个事件并发更新，version 冲突的一方重试；最终 version=2、事件=2、两个节点都 running |
+| 事件幂等 | 重复 event_id 被唯一约束拒绝；状态只应用一次 |
+| 事件重放 | 按 seq 回放得到与库内 state 一致（`appliedEvents` 比较时排序） |
+| 崩溃回滚 | 事务提交前 kill backend；version=0、事件=0；重试后 version=1、事件=1 |
+
+注意：
+
+- `pg` Pool 必须监听 `error`，否则被杀掉的空闲连接会以 unhandled error 终止进程。
+- `appliedEvents` 的顺序是提交顺序，事件日志是 seq 顺序；两者语义等价，比较/重放时排序或只比较业务字段。
+- 状态是 JSONB，事件日志是权威来源；M1 后需要快照/压缩。
+
+## 对 M1 的补充
+
+- `runs` 表加 `version`，`run_events` 加 `(run_id, event_id)` 唯一；应用事件用 `update ... where id=$1 and version=$2` 乐观锁，冲突重试。
+- 单活跃运行用 partial unique index 兜底，不只靠应用检查。
+- 崩溃恢复：事务提交前断开，状态与事件一起回滚；从事件日志重放即可恢复。
+
 ## 未覆盖
 
-- Postgres 事务、行锁、乐观并发、真实进程崩溃恢复。
 - 接管（agent 节点临时转人工）。
 - 退回包与产物快照（属于工作区/存储层）。
 - 多运行并发调度与队列。
@@ -45,5 +69,5 @@
 ## 风险
 
 - 事件日志会增长；M1 后需要快照/压缩策略。
-- 多 worker 同时应用同一运行的事件需要版本号或行锁；纯 reducer 不覆盖。
+- 多 worker 并发已用 version 乐观锁验证；真实 worker 的进程模型、重试上限与死信仍需 M1 落地。
 - 分支目标“只依赖分支节点”的约束需要在 UI/校验层明确提示。

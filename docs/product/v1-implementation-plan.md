@@ -45,8 +45,8 @@
 四个 spike，每个输出一页结论（可行/降级/放弃），必要时更新 ADR：
 
 1. **ACP spike**：Claude Code 适配器跑通 session 创建、prompt、流式、取消、权限请求、用量、进程重启恢复；cwd=节点目录 + 祖先目录只读挂载；顺带探测 DSH 适配器能力。
-2. **Workspace spike**：每节点 code-server 容器的启动时间、内存、闲置回收；iframe 鉴权；`.rounds` 只读挂载；祖先目录只读挂载；共享目录并发写的冲突检测。
-3. **Engine spike**：Postgres 状态机、依赖门控、单活跃运行、崩溃恢复、幂等状态迁移；验证不引入 Temporal 的可行性。纯 reducer 已完成（`spikes/03-engine`，13/13）；Postgres 事务/行锁/崩溃恢复待 Docker。
+2. **Workspace spike**：每节点 code-server 容器的启动时间、内存、闲置回收；iframe 鉴权；`.rounds` 只读挂载；祖先目录只读挂载；共享目录并发写的冲突检测。已完成：4 实例 2.5s、约 59 MiB/实例；加载后内存、同源反代与 WebSocket 待 M1。
+3. **Engine spike**：Postgres 状态机、依赖门控、单活跃运行、崩溃恢复、幂等状态迁移；验证不引入 Temporal 的可行性。已完成：纯 reducer 13/13 + Postgres 事务/乐观并发/崩溃回滚/事件重放 5/5（`spikes/03-engine`）。
 4. **Plugin spike**：subprocess 与 HTTP 两种执行器、异步 job、产物哈希、密钥注入、超时/取消。
 
 ### M1 骨架与最小闭环（3–4 周）
@@ -54,10 +54,10 @@
 - Monorepo、Docker Compose、数据库迁移、管理员种子账号。
 - 本地账号登录与会话。
 - 项目 CRUD；流水线画布（人工/智能体两类节点）；角色卡手工 CRUD 与版本；角色授予；人工节点派工。
-- 运行引擎：流水线版本快照、依赖门控、运行/节点状态、单活跃运行。reducer 参考 `spikes/03-engine`。
+- 运行引擎：流水线版本快照、依赖门控、运行/节点状态、单活跃运行。reducer 参考 `spikes/03-engine`；Postgres 乐观并发与事件重放已验证。
 - 智能体节点：Claude Code ACP、session brief、transcript、输出 glob 检查。
 - Harness 认证预检与配置隔离：预认证的 per-harness config dir，禁用宿主 hooks；节点启动前探测一次。
-- 人工节点：每节点 code-server、工作区、开始处理/提交、输出检查。
+- 人工节点：每节点 code-server、同源反代、工作区、开始处理/提交、输出检查；共享目录保存后冲突检测。
 - 审计：状态变更、派工、提交。
 
 出口：一条 agent → 人工 → agent 的流水线完整跑通；运行中重启编排器可恢复；工作区可打开、可提交。
@@ -128,10 +128,10 @@
 - **Harness 配置隔离**：宿主 `~/.claude` 的 hooks 会污染输出，甚至阻断 Write；空 config dir 会 `Authentication required`。M1 必须提供预认证的 per-harness config dir，并禁用宿主 hooks。
 - **单会话成本**：M0 实测基线约 27k tokens、$0.13–0.22/短回合；4 并发要按此估算，预算按节点/运行记账。
 - **适配器默认模式**：会话默认 `auto`，会自动批准权限；平台必须显式 `default`，永不暴露 `bypassPermissions`，OS 沙箱兜底。
-- **code-server 密度**：M0 压测；闲置回收；上限保护。
+- **code-server 密度**：M0 实测 4 个空载实例 2.5s、约 59 MiB/实例；加载真实工作区后的内存、同源反代与共享目录冲突仍需 M1 验证。闲置回收；上限保护。
 - **共享目录冲突**：M0 选定“保存后检测”或前置文件服务；M1 前定稿。
 - **长作业/孤儿进程**：M2 作业超时、取消、worker 重启清理；M5 压测。
-- **事件日志增长**：回放可恢复，但日志会累积；M1 后加快照/压缩策略，多 worker 需要版本号或行锁。
+- **事件日志增长**：回放可恢复，但日志会累积；M1 后加快照/压缩策略。多 worker 的 version 乐观锁已在 spike 03 验证。
 - **记忆上下文成本**：M4 注入上限与截断策略，按 key/recency。
 - **Windows 实验机**：M2 用一个示例验证外部 HTTP runner。
 - **插件执行器边界**：路径 jail、stdout 单 JSON、HTTP 产物鉴权、Windows 进程树 kill 必须在 M2 落实（spike 04 已验证契约）。
@@ -148,6 +148,7 @@
 6. **DSH 适配器**：M0 探测后决定是否进 v1 验收。
 7. **Harness 配置隔离**：预认证 config dir 如何注入（镜像内登录、挂载、密钥），M1 前定。
 8. **HTTP 产物鉴权**：签名 URL 还是平台代理下载，M2 前定。
+9. **code-server 同源反代与共享目录冲突检测**：反代路径/WebSocket 方案、保存后检测还是文件服务，M1 前定。
 
 ## 8. 第一周清单
 

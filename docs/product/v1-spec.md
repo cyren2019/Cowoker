@@ -287,6 +287,8 @@ done ──退回──▶ blocked/ready（新轮次）
   - 项目共享目录：读写（项目成员，含负责人）；只读（管理员）。
   - 个人工作目录：读写（仅该成员）。
   - `.rounds/`：只读，顶部轮次选择器切换。
+- M0 实测：4 个空闲实例 2.5s 健康、各约 59 MiB；镜像 4.149.1；login/app 无 X-Frame-Options/frame-ancestors，但必须同源反代以携带 `SameSite=Lax` cookie。
+- M0 实测：共享目录直接 bind mount 是 last-write-wins，无文件系统级锁；乐观锁需文件服务或保存后冲突检测。
 - 右侧对话窗由平台渲染：智能体节点连接该节点的 ACP 会话；人工节点连接成员级的**工作区助手**（默认模型由管理员配置，非流水线承担者）。运行中可插话；历史消息与工具调用可折叠。
 - 工作区助手：绑定成员的对话助手，可读当前节点目录、上游节点目录与共享目录、项目记忆“现行”条目；它不是流水线承担者，产出由成员手动落到文件；用量记在该成员名下。
 - 人工节点：`ready` 显示“开始处理”，点击后 `running`；提交时校验输出；可附文字结论；可发起退回。
@@ -398,7 +400,7 @@ Docker Compose 单机：
 
 - `web`（前端）、`api`、`orchestrator`、`worker`、`postgres`、`redis`。
 - 前端与后端都容器化：`web` 用 nginx 提供构建产物并反代 `/api`；开发环境同样用 Compose（dev profile 挂载源码热更新）。
-- `workspace`：按需启动 code-server 容器（每节点一个）。
+- `workspace`：按需启动 code-server 容器（每节点一个）；镜像固定 4.149.1（M0 实测）。
 - runner 容器：由工具插件定义，worker 启动；或外部 HTTP 服务。
 - 反向代理与 TLS 由部署方提供。
 - 单组织；不做多租户。

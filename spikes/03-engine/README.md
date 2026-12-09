@@ -1,4 +1,9 @@
-# Spike 03 — 运行状态机（纯逻辑）
+# Spike 03 — 运行状态机
+
+本 spike 分两部分：
+
+1. **纯 reducer**（`src/engine.mjs`）：13/13 PASS，见 `RESULT.md`。
+2. **Postgres 事务/并发/恢复**（`src/pg-spike.mjs`）：验证乐观并发、单活跃运行、崩溃回滚、事件重放。
 
 ## 要回答的问题
 
@@ -8,13 +13,22 @@
 4. 失败、重试、暂停、取消、单活跃运行、单节点单飞是否可表达？
 5. 事件幂等与重放能否支撑“崩溃后从事件日志恢复”？
 
-本 spike **不接数据库**，只验证 reducer 语义；Postgres 事务/行锁/真实进程崩溃恢复等 Docker 到位后补。
-
 ## 运行
+
+纯逻辑：
 
 ```bash
 npm start
 ```
+
+Postgres 部分（在 WSL 里起库）：
+
+```bash
+docker compose up -d --wait
+npm run pg
+```
+
+默认连接 `postgres://postgres:spike@127.0.0.1:15432/cowoker`，可用 `DATABASE_URL` 覆盖。若 Windows 到 WSL 的 localhost 端口不通，在 WSL 内运行脚本（需要 Node），或把 `DATABASE_URL` 指到 WSL IP。`docker-compose.yml` 用 tmpfs，数据是临时的，脚本每次重建表。
 
 ## 覆盖
 
@@ -29,10 +43,10 @@ npm start
 - 取消
 - 单活跃运行/项目、单节点单飞
 - 事件幂等、事件重放等价
+- Postgres：单活跃运行 partial unique index；两事件并发 + 版本冲突重试；重复事件唯一约束；kill backend 后事务回滚；事件日志重放
 
 ## 未覆盖
 
-- Postgres 事务、行锁、乐观并发、崩溃恢复
 - 接管（agent 节点临时转人工）
 - 退回包/产物快照（属于工作区与存储层）
 - 多运行并发调度
