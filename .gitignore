@@ -1,0 +1,7 @@
+node_modules/
+spikes/**/workspace/
+spikes/**/.claude-home/
+.env
+.env.*
+!.env.example
+*.log
