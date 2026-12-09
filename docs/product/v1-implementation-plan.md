@@ -46,7 +46,7 @@
 
 1. **ACP spike**：Claude Code 适配器跑通 session 创建、prompt、流式、取消、权限请求、用量、进程重启恢复；cwd=节点目录 + 祖先目录只读挂载；顺带探测 DSH 适配器能力。
 2. **Workspace spike**：每节点 code-server 容器的启动时间、内存、闲置回收；iframe 鉴权；`.rounds` 只读挂载；祖先目录只读挂载；共享目录并发写的冲突检测。
-3. **Engine spike**：Postgres 状态机、依赖门控、单活跃运行、崩溃恢复、幂等状态迁移；验证不引入 Temporal 的可行性。
+3. **Engine spike**：Postgres 状态机、依赖门控、单活跃运行、崩溃恢复、幂等状态迁移；验证不引入 Temporal 的可行性。纯 reducer 已完成（`spikes/03-engine`，13/13）；Postgres 事务/行锁/崩溃恢复待 Docker。
 4. **Plugin spike**：subprocess 与 HTTP 两种执行器、异步 job、产物哈希、密钥注入、超时/取消。
 
 ### M1 骨架与最小闭环（3–4 周）
@@ -54,7 +54,7 @@
 - Monorepo、Docker Compose、数据库迁移、管理员种子账号。
 - 本地账号登录与会话。
 - 项目 CRUD；流水线画布（人工/智能体两类节点）；角色卡手工 CRUD 与版本；角色授予；人工节点派工。
-- 运行引擎：流水线版本快照、依赖门控、运行/节点状态、单活跃运行。
+- 运行引擎：流水线版本快照、依赖门控、运行/节点状态、单活跃运行。reducer 参考 `spikes/03-engine`。
 - 智能体节点：Claude Code ACP、session brief、transcript、输出 glob 检查。
 - Harness 认证预检与配置隔离：预认证的 per-harness config dir，禁用宿主 hooks；节点启动前探测一次。
 - 人工节点：每节点 code-server、工作区、开始处理/提交、输出检查。
@@ -131,6 +131,7 @@
 - **code-server 密度**：M0 压测；闲置回收；上限保护。
 - **共享目录冲突**：M0 选定“保存后检测”或前置文件服务；M1 前定稿。
 - **长作业/孤儿进程**：M2 作业超时、取消、worker 重启清理；M5 压测。
+- **事件日志增长**：回放可恢复，但日志会累积；M1 后加快照/压缩策略，多 worker 需要版本号或行锁。
 - **记忆上下文成本**：M4 注入上限与截断策略，按 key/recency。
 - **Windows 实验机**：M2 用一个示例验证外部 HTTP runner。
 - **插件执行器边界**：路径 jail、stdout 单 JSON、HTTP 产物鉴权、Windows 进程树 kill 必须在 M2 落实（spike 04 已验证契约）。
