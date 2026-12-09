@@ -1,0 +1,1644 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>研发协作平台 · 交互原型</title>
+<style>
+  :root {
+    font-family: "Segoe UI", "Microsoft YaHei UI", "PingFang SC", system-ui, sans-serif;
+    color: #1d2b27;
+    background: #f7f9f8;
+    font-size: 14px;
+    --ink: #1d2b27;
+    --muted: #64736e;
+    --faint: #83908b;
+    --line: #e2e8e5;
+    --white: #fff;
+    --green: #086c57;
+    --green-dark: #075343;
+    --green-soft: #e5f4ed;
+    --purple: #6255a6;
+    --purple-soft: #eeebfc;
+    --blue: #2e618f;
+    --blue-soft: #eaf3fc;
+    --amber: #8d521b;
+    --amber-soft: #fcf1df;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; min-width: 320px; }
+  button, input, textarea, select { font: inherit; }
+  button { cursor: pointer; }
+  button:disabled { opacity: .48; cursor: default; }
+  button, a, input, textarea, select { -webkit-tap-highlight-color: transparent; }
+  button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-visible {
+    outline: 2px solid #148c70; outline-offset: 3px;
+  }
+  button, h1, h2, h3, p { margin: 0; }
+  .icon { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.65; stroke-linecap: round; stroke-linejoin: round; flex: none; vertical-align: middle; }
+  .app { display: grid; grid-template-columns: 220px minmax(0, 1fr); min-height: 100dvh; }
+  .sidebar { position: sticky; top: 0; height: 100dvh; display: flex; flex-direction: column; padding: 23px 15px 14px; background: #fbfcfb; border-right: 1px solid var(--line); }
+  .identity { display: flex; align-items: center; gap: 11px; padding: 0 7px; }
+  .brand { display: grid; place-items: center; width: 39px; height: 39px; border-radius: 12px; background: #096552; color: white; box-shadow: inset 0 1px 1px #ffffff50, 0 2px 4px #094f4320; }
+  .brand .icon { width: 22px; height: 22px; }
+  .identity strong { display: block; font-size: 16px; letter-spacing: .05em; }
+  .identity small { display: block; color: var(--muted); font-size: 11px; margin-top: 3px; }
+  .side-label { margin: 34px 9px 9px; color: var(--muted); font-size: 11px; font-weight: 650; letter-spacing: .12em; }
+  .nav { width: 100%; display: flex; align-items: center; gap: 11px; text-align: left; color: #43524d; padding: 11px 10px; height: 43px; margin: 0 0 3px; border: 0; border-radius: 8px; background: transparent; white-space: nowrap; }
+  .nav:hover, .item:hover, .flat:hover { background: #edf2ef; }
+  .nav.active { color: #075c49; background: #e5f2eb; font-weight: 700; }
+  .nav.active .nav-mark { margin-left: auto; height: 5px; width: 5px; border-radius: 50%; background: #0e775b; }
+  .side-heading { display: flex; align-items: center; justify-content: space-between; margin: 27px 5px 7px 9px; color: var(--muted); font-size: 11px; font-weight: 650; letter-spacing: .12em; }
+  .projects-list { min-height: 0; overflow-y: auto; }
+  .item { display: flex; align-items: center; gap: 9px; width: 100%; padding: 9px; background: transparent; border: 0; border-radius: 7px; text-align: left; color: #4a5a54; font-size: 12px; }
+  .item > span:last-child { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .item.current { color: #075c49; font-weight: 700; }
+  .project-dot { width: 8px; height: 8px; border-radius: 3px; flex: none; background: #78ba9f; }
+  .project-dot.second { background: #9c92c8; }
+  .side-bottom { margin-top: auto; padding-top: 16px; }
+  .demo-label { display: flex; align-items: center; gap: 8px; color: #5b6d64; font-size: 11px; padding: 9px 8px 14px; }
+  .demo-label i { width: 7px; height: 7px; background: #73ad98; border-radius: 50%; }
+  .profile { border-top: 1px solid var(--line); display: flex; align-items: center; gap: 10px; padding: 14px 5px 0; }
+  .avatar { display: grid; place-items: center; border-radius: 50%; width: 32px; height: 32px; background: #e4eee8; color: #376450; font-size: 12px; font-weight: 750; flex: none; }
+  .avatar.purple { background: var(--purple-soft); color: var(--purple); }
+  .profile strong, .profile small { display: block; }
+  .profile strong { font-size: 12px; }
+  .profile small { color: var(--muted); font-size: 10px; margin-top: 4px; }
+  .profile .flat { margin-left: auto; }
+  .main { min-width: 0; }
+  .topbar { height: 63px; display: flex; justify-content: space-between; align-items: center; padding: 0 29px; gap: 12px; border-bottom: 1px solid var(--line); background: white; }
+  .crumbs, .top-actions, .row, .actions, .inline { display: flex; align-items: center; gap: 9px; min-width: 0; }
+  .crumbs { white-space: nowrap; overflow: hidden; color: var(--muted); font-size: 12px; }
+  .crumbs .icon { width: 13px; height: 13px; color: #8e9c95; }
+  .crumbs strong { color: var(--ink); overflow: hidden; text-overflow: ellipsis; font-weight: 650; }
+  .top-actions { gap: 12px; }
+  .top-search { display: flex; align-items: center; gap: 7px; width: 180px; height: 33px; border-radius: 7px; border: 1px solid #e8edea; background: #f8faf9; color: var(--muted); padding: 0 8px; font-size: 12px; white-space: nowrap; }
+  .top-search .icon { width: 15px; height: 15px; }
+  kbd { font: 10px "Segoe UI", sans-serif; border: 1px solid var(--line); border-radius: 4px; padding: 2px 4px; background: white; margin-left: auto; color: var(--muted); white-space: nowrap; }
+  .flat, .button { border: 1px solid transparent; background: transparent; border-radius: 8px; color: #42534b; display: inline-flex; height: 34px; padding: 0 10px; align-items: center; justify-content: center; gap: 7px; white-space: nowrap; font-size: 12px; font-weight: 650; }
+  .flat { width: 32px; padding: 0; flex: none; position: relative; }
+  .flat.small { height: 25px; width: 25px; }
+  .flat.small .icon, .button .icon { width: 16px; height: 16px; }
+  .flat.on { background: var(--green-soft); color: var(--green); }
+  .flat.notify::after { content: ""; height: 6px; width: 6px; border: 1.5px solid white; background: #d0935a; border-radius: 50%; position: absolute; top: 6px; right: 6px; }
+  .button { border-color: #dce5df; background: white; padding: 0 12px; }
+  .button:hover { background: #f0f5f2; border-color: #bccdc3; }
+  .button.primary { background: var(--green); color: white; border-color: var(--green); }
+  .button.primary:hover { background: var(--green-dark); }
+  .button.danger { color: #a04949; }
+  .button.link { padding: 0; height: auto; border: 0; background: transparent; color: var(--green); }
+  .page { padding: 25px 28px 20px; }
+  .hero { display: flex; justify-content: space-between; gap: 15px; align-items: center; margin-bottom: 22px; }
+  .hero h1 { font-size: clamp(24px, 2.45vw, 33px); letter-spacing: -.025em; font-weight: 740; line-height: 1.28; }
+  .hero p { color: var(--muted); font-size: 12px; margin-top: 8px; line-height: 1.55; }
+  .hero-title { gap: 13px; align-items: center; }
+  .hero-copy { min-width: 0; }
+  .hero-icon { display: grid; place-items: center; width: 49px; height: 49px; border: 1px solid #d6eae0; background: #e7f2eb; color: #227557; border-radius: 13px; flex: none; }
+  .hero-icon .icon { width: 25px; height: 25px; }
+  .hero .actions .button { height: 37px; }
+  .badge { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; padding: 3px 7px; border-radius: 5px; background: #eef2f0; color: #54635c; font-size: 10px; font-weight: 650; flex: none; }
+  .badge.green { background: var(--green-soft); color: #17684d; }
+  .badge.amber { background: var(--amber-soft); color: var(--amber); }
+  .badge.purple { background: var(--purple-soft); color: var(--purple); }
+  .badge.blue { background: var(--blue-soft); color: var(--blue); }
+  .badge.red { background: #fae9e9; color: #963c46; }
+  .badge .dot { width: 5px; height: 5px; border-radius: 50%; background: currentColor; }
+  .tabs { display: flex; gap: 21px; border-bottom: 1px solid var(--line); margin-bottom: 16px; overflow-x: auto; }
+  .tab { display: flex; align-items: center; justify-content: center; gap: 6px; background: transparent; border: 0; border-bottom: 2px solid transparent; padding: 0 1px 10px; color: var(--muted); font-size: 12px; font-weight: 640; min-height: 35px; white-space: nowrap; }
+  .tab .icon { width: 15px; height: 15px; }
+  .tab:hover { color: var(--green); }
+  .tab.active { border-bottom-color: var(--green); color: var(--green); font-weight: 730; }
+  .card { min-width: 0; border-radius: 12px; border: 1px solid var(--line); background: white; box-shadow: 0 1px 2px #1a3e2910; }
+  .flow-layout { display: grid; grid-template-columns: minmax(0, 1fr) 314px; gap: 13px; align-items: stretch; }
+  .flow-layout.full { grid-template-columns: minmax(0, 1fr); }
+  .flow { height: clamp(510px, calc(100dvh - 270px), 810px); display: flex; flex-direction: column; overflow: hidden; position: relative; }
+  .flow-head, .panel-head { padding: 14px 16px; display: flex; align-items: center; justify-content: space-between; gap: 10px; border-bottom: 1px solid var(--line); }
+  .flow-head .title-icon { color: #3a7d68; background: #edf6f1; }
+  .title-icon { background: #f0f3f1; color: #5b776d; display: grid; place-items: center; width: 34px; height: 34px; border-radius: 8px; flex: none; }
+  .flow-head strong, .panel-head strong { display: block; font-size: 13px; font-weight: 720; }
+  .flow-head small { display: block; color: var(--muted); margin-top: 3px; font-size: 10.5px; }
+  .graph-view { flex: 1; position: relative; overflow: hidden; background: #f7faf8; background-image: radial-gradient(circle, #cddbd3 1px, transparent 1.15px); background-size: 18px 18px; }
+  .world { width: 800px; height: 450px; position: absolute; transform-origin: 0 0; }
+  .edges { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; overflow: visible; }
+  .edge { stroke: #9aada3; stroke-width: 2; fill: none; }
+  .edge.near { stroke: #39947a; stroke-width: 2.4; }
+  .edge.feedback { stroke: #b5854d; stroke-width: 1.7; stroke-dasharray: 6 4; }
+  .edge.feedback.near { stroke: #9a5c23; stroke-width: 2.4; }
+  .edge.selected { stroke: #2164a4; stroke-width: 3; }
+  .edge-hit { stroke: transparent; stroke-width: 15; fill: none; pointer-events: stroke; cursor: pointer; }
+  .edge-hit:focus-visible { stroke: #3385be50; outline: none; }
+  .feedback-label { fill: #8d521b; font-size: 11px; font-weight: 650; paint-order: stroke; stroke: #f7faf8; stroke-width: 6px; stroke-linejoin: round; }
+  .node { position: absolute; width: 204px; height: 100px; display: flex; flex-direction: column; justify-content: space-between; padding: 11px; border: 1px solid #d9e3dd; border-radius: 11px; background: white; color: var(--ink); text-align: left; box-shadow: 0 2px 5px #1a4c3110; touch-action: none; user-select: none; }
+  .node:hover { border-color: #73a994; }
+  .node.selected { border-color: #228168; box-shadow: 0 0 0 3px #d5ece1, 0 3px 8px #2156411d; }
+  .node.source { border: 2px dashed #0d8c6b; }
+  .node-icon, .node-type-icon { width: 30px; height: 30px; border-radius: 8px; display: grid; place-items: center; flex: none; }
+  .node-icon.agent, .node-type-icon.agent { background: var(--purple-soft); color: var(--purple); }
+  .node-icon.human, .node-type-icon.human { background: var(--amber-soft); color: var(--amber); }
+  .node-icon .icon { width: 17px; height: 17px; }
+  .node-top { gap: 8px; }
+  .node-top span:last-child { font-size: 10px; color: #5d6e65; }
+  .node strong { font-size: 14px; letter-spacing: .01em; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .node-foot { display: flex; justify-content: space-between; align-items: center; gap: 5px; }
+  .node-foot > small { font-size: 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--muted); }
+  .port { position: absolute; width: 9px; height: 9px; border: 1.5px solid #9aafa4; border-radius: 50%; background: white; top: calc(50% - 4.5px); }
+  .port.left { left: -5px; }
+  .port.right { right: -5px; }
+  .node.selected .port { border-color: #268168; }
+  .graph-tools, .zoom-tools { display: flex; position: absolute; z-index: 1; gap: 2px; padding: 3px; background: white; border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 2px 5px #244b3310; }
+  .graph-tools { flex-direction: column; top: 12px; left: 12px; }
+  .zoom-tools { bottom: 12px; left: 12px; align-items: center; }
+  .graph-tools .flat, .zoom-tools .flat { width: 30px; height: 30px; border-radius: 6px; }
+  .zoom-label { min-width: 36px; text-align: center; font-size: 10px; font-weight: 650; color: #53665b; }
+  .minimap { position: absolute; bottom: 12px; right: 12px; width: 105px; height: 61px; border: 1px solid #dce8e1; border-radius: 8px; background: #ffffffed; }
+  .mini-node { position: absolute; background: #c4d5cc; border-radius: 2px; width: 23px; height: 11px; }
+  .mini-node.selected { background: #71ac97; }
+  .graph-hint { position: absolute; top: 12px; left: 60px; padding: 7px 9px; background: white; color: var(--green); box-shadow: 0 1px 5px #164c301a; border: 1px solid var(--line); border-radius: 6px; font-size: 11px; }
+  .edge-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; color: var(--ink); max-width: calc(100% - 72px); padding: 5px 7px; z-index: 1; }
+  .edge-controls .button { height: 27px; }
+  .compact-nodes { display: none; }
+  .flow-foot { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 11px 14px; border-top: 1px solid var(--line); font-size: 10.5px; color: var(--muted); }
+  .flow-foot .row { gap: 12px; }
+  .key { display: flex; align-items: center; gap: 5px; white-space: nowrap; }
+  .key i { width: 7px; height: 7px; border-radius: 2px; background: #b6ace7; }
+  .key.human i { background: #e1b77f; }
+  .key.feedback i { width: 14px; height: 0; border-top: 2px dashed #b5854d; background: none; border-radius: 0; }
+  .inspector { display: flex; flex-direction: column; min-height: 0; height: clamp(510px, calc(100dvh - 270px), 810px); overflow: hidden; }
+  .inspector .panel-head { min-height: 62px; padding-top: 12px; padding-bottom: 12px; }
+  .inspector .panel-head .row { gap: 7px; }
+  .inspector .panel-head .icon { width: 16px; height: 16px; }
+  .node-header { padding: 14px 15px 8px; gap: 11px; }
+  .node-header h2 { font-size: 16px; }
+  .node-header .node-type-icon { width: 37px; height: 37px; }
+  .node-header small { display: block; margin-top: 5px; color: var(--muted); font-size: 11px; }
+  .inspector .tabs { gap: 15px; padding: 0 15px; margin: 0; flex: none; }
+  .inspector .tab { padding: 7px 1px 8px; font-size: 11px; }
+  .panel-body { min-height: 0; flex: 1; overflow: auto; padding: 13px 15px; }
+  .panel-footer { padding: 10px 14px; display: flex; align-items: center; gap: 6px; border-top: 1px solid var(--line); }
+  .panel-footer .primary { flex: 1; }
+  label.field { display: grid; gap: 5px; font-weight: 650; color: #45554d; font-size: 11.5px; margin-bottom: 10px; }
+  input, textarea, select { width: 100%; min-width: 0; border: 1px solid #dce6e0; color: var(--ink); border-radius: 6px; padding: 7px 8px; font-size: 12px; background: #fbfcfb; }
+  input, select { height: 32px; }
+  textarea { min-height: 63px; resize: vertical; line-height: 1.6; }
+  textarea::placeholder, input::placeholder { color: #718078; }
+  .fields-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .section-title { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 15px 16px; border-bottom: 1px solid var(--line); }
+  .section-title h2 { font-size: 14px; }
+  .section-title p { margin-top: 4px; color: var(--muted); font-size: 11px; }
+  .stack { display: grid; gap: 14px; }
+  .metric-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+  .metric { padding: 14px; display: grid; gap: 7px; }
+  .metric .row { justify-content: space-between; }
+  .metric b { font-size: 24px; font-weight: 720; letter-spacing: -.03em; }
+  .metric span, .metric small { color: var(--muted); font-size: 11px; }
+  .metric .icon { color: #3f8b71; }
+  .two-col { display: grid; grid-template-columns: minmax(0, 1.33fr) minmax(0, 1fr); gap: 14px; }
+  .table-wrap { overflow: auto; }
+  table { width: 100%; border-collapse: collapse; text-align: left; font-size: 12px; white-space: nowrap; }
+  th, td { padding: 12px 15px; border-bottom: 1px solid #e9efeb; }
+  th { background: #fafcfb; color: var(--muted); font-size: 11px; font-weight: 650; }
+  tbody tr:last-child td { border-bottom: 0; }
+  td.muted, small.muted, p.muted { color: var(--muted); }
+  .table-action { display: flex; gap: 10px; align-items: center; }
+  .table-action .button { height: 27px; padding: 0 7px; }
+  .timeline { padding: 17px; }
+  .timeline-line { display: grid; grid-template-columns: minmax(108px, 1fr) repeat(5, minmax(14px, .7fr)); gap: 0; align-items: center; margin: 0 0 13px; }
+  .timeline-line span { font-size: 11px; color: var(--muted); }
+  .timeline-line strong { font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding-right: 7px; }
+  .gantt-bar { height: 15px; background: #a3d8c1; border-radius: 4px; border-left: 3px solid #27886a; grid-row: 1; }
+  .gantt-bar.wait { border-left-color: #bf8854; background: #efd4ad; }
+  .gantt-bar.plan { border-left-color: #9383c8; background: #ded7f5; }
+  .timeline-line strong { grid-row: 1; grid-column: 1; }
+  .bar, .resource { display: flex; align-items: center; gap: 10px; font-size: 11px; }
+  .resources { display: grid; gap: 14px; padding: 16px; }
+  .resource span:first-child { width: 55px; }
+  .track { height: 5px; background: #e9efeb; flex: 1; border-radius: 4px; }
+  .track i { display: block; background: #5ba88b; height: 100%; border-radius: 4px; }
+  .kanban { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 13px; }
+  .kanban-col { background: #eff4f1; border: 1px solid #e4ece7; border-radius: 10px; padding: 11px; min-height: 190px; }
+  .kanban-col h2 { display: flex; align-items: center; gap: 9px; font-size: 13px; margin: 3px 4px 12px; }
+  .task { display: grid; gap: 9px; text-align: left; width: 100%; margin-bottom: 8px; padding: 12px; border: 1px solid var(--line); border-radius: 8px; background: white; color: var(--ink); }
+  .task:hover { border-color: #78b49e; }
+  .task small { font-size: 11px; color: var(--muted); }
+  .task strong { font-size: 13px; }
+  .task .row { justify-content: space-between; }
+  .workspace { min-height: 460px; height: clamp(460px, calc(100dvh - 201px), 900px); display: grid; grid-template-columns: 226px minmax(0, 1fr) 300px; overflow: hidden; }
+  .rework-note { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 12px; margin-bottom: 12px; padding: 9px 13px; border: 1px solid #efdfc2; border-radius: 8px; background: #fff8eb; color: #76512c; font-size: 12px; }
+  .rework-note span { flex: 1 1 180px; overflow-wrap: anywhere; }
+  .workspace.rework { height: clamp(460px, calc(100dvh - 250px), 900px); }
+  .ws-files, .ws-edit, .ws-chat { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+  .ws-files { background: #f8faf9; border-right: 1px solid var(--line); }
+  .ws-chat { border-left: 1px solid var(--line); }
+  .ws-head { display: flex; align-items: center; justify-content: space-between; gap: 7px; min-height: 47px; padding: 9px 12px; border-bottom: 1px solid var(--line); font-size: 12px; }
+  .ws-head .icon { width: 15px; height: 15px; color: var(--green); }
+  .ws-head select { flex: 1; max-width: 190px; height: 27px; font-size: 11px; }
+  .tree { padding: 9px 8px; overflow: auto; }
+  .folder { padding: 9px 5px 5px; color: #53645c; font-size: 11px; font-weight: 700; display: flex; align-items: center; gap: 6px; }
+  .folder .icon, .file .icon { width: 15px; height: 15px; }
+  .file { width: 100%; border: 0; border-radius: 5px; color: var(--ink); background: transparent; text-align: left; padding: 7px 5px 7px 22px; display: flex; align-items: center; gap: 7px; font-size: 11px; }
+  .file.active, .file:hover { background: #e6f2ec; color: var(--green); }
+  .file span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .editor { width: 100%; flex: 1; resize: none; border: 0; border-radius: 0; padding: 17px; background: #fff; font: 12px/1.85 Consolas, "Microsoft YaHei UI", monospace; }
+  .editor:focus-visible { outline-offset: -2px; }
+  .ws-bottom { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 8px 12px; border-top: 1px solid var(--line); color: var(--muted); font-size: 10.5px; }
+  .messages { padding: 12px; display: flex; flex-direction: column; gap: 10px; flex: 1; overflow: auto; min-height: 120px; }
+  .message { border-radius: 8px; background: #f3f6f4; padding: 9px 10px; line-height: 1.65; color: #394b42; font-size: 12px; overflow-wrap: anywhere; }
+  .message.mine { background: #e8f4ee; margin-left: 12px; }
+  .chat-compose { border-top: 1px solid var(--line); padding: 10px; }
+  .chat-compose textarea { width: 100%; min-height: 62px; }
+  .chat-compose .row { justify-content: space-between; margin-top: 4px; }
+  .empty { color: var(--muted); font-size: 12px; line-height: 1.7; padding: 20px; }
+  .graph-view > .empty { position: absolute; top: 40%; left: 12%; right: 12%; text-align: center; }
+  .employee-filter { align-self: flex-end; width: 142px; margin-bottom: 0 !important; }
+  .callout { font-size: 11px; line-height: 1.7; border: 1px solid #e2ebe6; border-radius: 7px; padding: 9px 10px; color: #52665c; background: #f6f9f7; }
+  .file-path { display: block; font: 11px/1.65 Consolas, monospace; color: #346955; overflow-wrap: anywhere; margin: 6px 0 10px; }
+  .memo-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+  .memo { padding: 14px; }
+  .memo h3 { font-size: 13px; padding: 7px 0; }
+  .memo p { color: var(--muted); font-size: 12px; line-height: 1.65; white-space: pre-wrap; }
+  .memo small { display: block; margin-top: 12px; color: var(--muted); font-size: 10px; }
+  dialog { border: 1px solid #dbe5e0; border-radius: 13px; width: min(460px, calc(100vw - 24px)); padding: 0; box-shadow: 0 20px 70px #17372b3d; color: var(--ink); }
+  dialog::backdrop { background: #17362d4d; }
+  dialog h2 { font-size: 16px; }
+  .dialog-body { padding: 15px 16px 7px; max-height: 65dvh; overflow-y: auto; }
+  .dialog-foot { padding: 10px 16px; display: flex; gap: 8px; justify-content: flex-end; border-top: 1px solid var(--line); }
+  .toast { position: fixed; z-index: 9; right: 22px; bottom: 20px; max-width: min(420px, 90vw); border-radius: 9px; background: #204d40; color: white; padding: 11px 14px; font-size: 12px; box-shadow: 0 4px 16px #132f2640; }
+  .search-result { padding: 8px; display: flex; width: 100%; text-align: left; border: 0; border-radius: 6px; background: transparent; align-items: center; gap: 8px; color: #284338; }
+  .search-result:hover { background: var(--green-soft); }
+  [hidden] { display: none !important; }
+  @media (max-width: 1230px) {
+    .app { grid-template-columns: 188px minmax(0, 1fr); }
+    .page { padding: 21px 20px; }
+    .topbar { padding: 0 20px; }
+    .flow-layout { grid-template-columns: minmax(0, 1fr) 285px; }
+    .workspace { grid-template-columns: 177px minmax(0, 1fr) 248px; }
+  }
+  @media (max-width: 970px) {
+    .app { grid-template-columns: 62px minmax(0, 1fr); }
+    .sidebar { padding: 15px 8px; align-items: stretch; }
+    .identity { justify-content: center; padding: 0; margin-bottom: 25px; }
+    .identity > div:not(.brand), .nav span, .side-label, .side-heading, .projects-list, .side-bottom .demo-label, .profile > div:not(.avatar), .profile .flat { display: none; }
+    .profile, .nav { justify-content: center; padding-left: 0; padding-right: 0; }
+    .flow-layout { grid-template-columns: minmax(0, 1fr) 255px; }
+    .flow-head { padding: 11px; }
+    .flow-head .title-icon { display: none; }
+    .workspace { grid-template-columns: 148px minmax(0, 1fr) 207px; }
+  }
+  @media (max-width: 715px) {
+    .page { padding: 15px 12px; }
+    .topbar { height: 52px; padding: 0 12px; }
+    .top-search { width: 31px; padding: 0; justify-content: center; }
+    .top-search span, .top-search kbd, .hero .hero-icon { display: none; }
+    .top-actions { gap: 5px; }
+    .hero { align-items: flex-start; flex-direction: column; gap: 11px; margin-bottom: 16px; }
+    .hero h1 { font-size: 23px; }
+    .tabs { gap: 13px; }
+    .flow-layout { grid-template-columns: minmax(0, 1fr); }
+    .flow { height: 470px; }
+    .inspector { height: auto; max-height: 535px; }
+    .flow-foot { padding: 8px; }
+    .flow-foot > span:last-child { display: none; }
+    .graph-tools { flex-direction: row; }
+    .graph-tools .flat[data-id="pan"], .zoom-tools, .minimap, .world { display: none; }
+    .graph-hint { left: 117px; }
+    .compact-nodes { display: grid; align-content: start; gap: 7px; position: absolute; inset: 56px 10px 10px; overflow: auto; padding: 1px 4px 3px 1px; }
+    .compact-node { display: grid; width: 100%; gap: 5px; border: 1px solid #d5e2da; border-radius: 8px; background: white; color: var(--ink); text-align: left; padding: 8px; }
+    .compact-node.selected { border-color: #228168; background: #edf7f1; }
+    .compact-node.source { border: 2px dashed #0d8c6b; }
+    .compact-node strong { font-size: 12px; }
+    .compact-node small { color: var(--muted); font-size: 10px; }
+    .compact-node .node-icon { width: 24px; height: 24px; }
+    .compact-node .node-icon .icon { width: 14px; height: 14px; }
+    .compact-node .badge { margin-left: auto; }
+    .metric-grid, .memo-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .two-col, .kanban, .workspace { grid-template-columns: minmax(0, 1fr); }
+    .workspace, .workspace.rework { height: auto; }
+    .hero .actions { flex-wrap: wrap; }
+    .ws-files { border-right: 0; border-bottom: 1px solid var(--line); max-height: 190px; }
+    .ws-chat { border-left: 0; border-top: 1px solid var(--line); }
+    .editor { min-height: 310px; }
+    .messages { max-height: 290px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { scroll-behavior: auto !important; }
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <aside class="sidebar" id="sidebar" aria-label="主导航"></aside>
+  <main class="main">
+    <header class="topbar" id="topbar"></header>
+    <div class="page" id="page"></div>
+  </main>
+</div>
+<dialog id="dialog" aria-labelledby="dialog-title"></dialog>
+<div class="toast" id="toast" role="status" hidden></div>
+<script>
+// Standalone prototype for testing node configuration, handoff and status visibility.
+const paths = {
+  brand: '<path d="M3 9 12 4l9 5-9 5-9-5Z"/><path d="m3 13 9 5 9-5M3 17l9 5 9-5"/>',
+  grid: '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>',
+  folder: '<path d="M3 6a2 2 0 0 1 2-2h4l3 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/>',
+  panel: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M8 4v16m8-16v16"/>',
+  gear: '<circle cx="12" cy="12" r="3"/><path d="M10 3h4l.6 2.5 2 .9 2.4-1 2 3.4-1.8 1.8v2.8l1.8 1.8-2 3.4-2.4-1-2 .9L14 21h-4l-.6-2.5-2-.9-2.4 1-2-3.4 1.8-1.8v-2.8L3 8.8l2-3.4 2.4 1 2-.9Z"/>',
+  search: '<circle cx="10.8" cy="10.8" r="6"/><path d="m15 15 5 5"/>',
+  bell: '<path d="M18 8a6 6 0 0 0-12 0c0 6-2 7-2 8h16c0-1-2-2-2-8m-8 12a2 2 0 0 0 4 0"/>',
+  chevron: '<path d="m9 6 6 6-6 6"/>',
+  down: '<path d="m6 9 6 6 6-6"/>',
+  turbine: '<circle cx="12" cy="10" r="2"/><path d="m12 8 1-6m0 9 6 3m-9-3-6 4m9-3 1 9m-3-8-1 8m-3 0h10"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>',
+  minus: '<path d="M5 12h14"/>',
+  play: '<path d="m9 5 11 7-11 7Z"/>',
+  flow: '<rect x="2.5" y="9" width="6" height="6" rx="1"/><rect x="15.5" y="3" width="6" height="6" rx="1"/><rect x="15.5" y="15" width="6" height="6" rx="1"/><path d="M8.5 12H12V6h3.5M12 12v6h3.5"/>',
+  history: '<path d="M3 12a9 9 0 1 1 2 5.7M3 5v7h7m2-5v5l3 2"/>',
+  memory: '<rect x="5" y="3" width="15" height="18" rx="2"/><path d="M9 8h7m-7 4h7m-7 4h4M5 7H3m2 5H3m2 5H3"/>',
+  user: '<circle cx="12" cy="8" r="3.3"/><path d="M5 20v-1a4 4 0 0 1 4-4h6a4 4 0 0 1 4 4v1"/>',
+  bot: '<rect x="4" y="7" width="16" height="12" rx="3"/><path d="M12 7V4m-3 8h.1m5.9 0h.1M2 12v3m20-3v3m-12 1h4"/>',
+  pointer: '<path d="m5 3 14 10-7 1-3 6Z"/>',
+  hand: '<path d="M8 13V6a1.5 1.5 0 0 1 3 0v5-7a1.5 1.5 0 0 1 3 0v7-5a1.5 1.5 0 0 1 3 0v6-3a1.5 1.5 0 0 1 3 0v5c0 4-2 7-6 7h-1c-2 0-3-1-5-3l-4-4a1.5 1.5 0 0 1 2-2l2 2"/>',
+  link: '<path d="m10 13 4-4m-6 6-2 2a3.5 3.5 0 0 1-5-5l4-4a3.5 3.5 0 0 1 5 0m4 8a3.5 3.5 0 0 0 5 0l4-4a3.5 3.5 0 0 0-5-5l-2 2" transform="translate(2 1) scale(.83)"/>',
+  fit: '<path d="M9 4H4v5m11-5h5v5M4 15v5h5m11-5v5h-5"/><rect x="9" y="9" width="6" height="6" rx="1"/>',
+  tune: '<path d="M4 7h5m4 0h7M4 17h9m4 0h3"/><circle cx="11" cy="7" r="2"/><circle cx="15" cy="17" r="2"/>',
+  close: '<path d="m6 6 12 12M6 18 18 6"/>',
+  arrow: '<path d="M4 12h15m-6-6 6 6-6 6"/>',
+  back: '<path d="M19 12H4m6-6-6 6 6 6"/>',
+  loop: '<path d="M8 7h8a4 4 0 0 1 4 4m-4 6H8a4 4 0 0 1-4-4M7 3 3 7l4 4m10 2 4 4-4 4"/>',
+  dots: '<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>',
+  file: '<path d="M6 3h8l4 4v14H6Z"/><path d="M14 3v5h4M9 12h6m-6 4h6"/>',
+  clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
+  check: '<path d="m5 12 4 4L19 6"/>',
+  cube: '<path d="m12 3 9 4.5v9L12 21l-9-4.5v-9L12 3Zm0 9 9-4.5M12 12 3 7.5m9 4.5v9"/>',
+  cpu: '<rect x="5" y="5" width="14" height="14" rx="2"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3"/>',
+  spark: '<path d="M12 2c1 6 4 9 10 10-6 1-9 4-10 10-1-6-4-9-10-10 6-1 9-4 10-10Z"/>',
+  send: '<path d="m3 4 18 8-18 8 3-8-3-8Zm3 8h14"/>',
+  archive: '<rect x="3" y="4" width="18" height="5" rx="1"/><path d="M5 9v11h14V9m-10 4h6"/>',
+  shield: '<path d="m12 3 8 3v5c0 4-3 8-8 10-5-2-8-6-8-10V6l8-3Z"/><path d="m8 12 3 3 5-5"/>'
+};
+const icons = name => `<svg class="icon" viewBox="0 0 24 24" aria-hidden="true">${paths[name] || paths.file}</svg>`;
+const esc = value => String(value ?? "").replace(/[&<>"']/g, char => ({
+  "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+})[char]);
+const $ = selector => document.querySelector(selector);
+const stamp = () => new Date().toLocaleTimeString("zh-CN", {hour: "2-digit", minute: "2-digit", hour12: false});
+const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
+const roles = ["研发工程师", "测试工程师", "项目经理", "仿真工程师"];
+const people = ["林澈", "许安", "周宁"];
+const navs = [["dashboard", "grid", "研发看板"], ["project", "folder", "项目空间"], ["workspace", "panel", "我的工作区"], ["system", "gear", "系统设置"]];
+const node = (id, name, type, role, owner, x, y, details) => ({
+  id, name, type, role, owner, x, y, due: "2026-12-11", projectInput: "", proc: "", output: "",
+  harness: "Codex", model: "GPT-5.4", prompt: "", sandbox: "节点目录可写", skills: "", plugins: "", files: {}, ...details
+});
+const initialNodes = [
+  node("prepare", "准备仿真输入", "agent", "研发工程师", "Codex", 44, 178, {
+    proc: "读取控制器版本与项目规范，整理仿真运行所需的输入清单。",
+    projectInput: "控制器参数 v0.8.2、项目规范", output: "case-matrix.yaml", skills: "工况清单整理",
+    files: {"case-matrix.yaml": "controller: v0.8.2\ncases:\n  - DLC-1.2\n  - DLC-1.3\n  - DLC-6.1"}
+  }),
+  node("simulation", "执行载荷仿真", "human", "仿真工程师", "林澈", 291, 98, {
+    proc: "核对模型与控制器版本，在外部仿真系统中提交算例。填写作业编号，完成后提交结果及异常记录。",
+    projectInput: "模型 v2.4、case-matrix.yaml", output: "分工况结果链接、失败工况清单、异常说明",
+    files: {"仿真作业说明.md": "# 执行载荷仿真\n\n## 输入\n- 风机模型 v2.4\n- 控制器 v0.8.2\n- 工况清单 case-matrix.yaml\n\n## 执行过程\n1. 核对模型与控制器版本。\n2. 在外部系统提交算例。\n3. 将作业编号和运行结果登记到本节点。\n\n## 预期成果\n分工况结果链接、失败工况清单、异常说明。", "case-matrix.yaml": "controller: v0.8.2\nmodel: WT-24 v2.4\ncases:\n  - DLC-1.2\n  - DLC-1.3\n  - DLC-6.1"}
+  }),
+  node("summary", "汇总载荷结果", "agent", "研发工程师", "DSH", 538, 98, {
+    harness: "DSH", model: "DeepSeek V4 Flash", proc: "读取执行节点发布的载荷结果，按工况汇总结果和异常。",
+    projectInput: "仿真作业结果、异常清单", output: "载荷分析摘要.md", files: {"载荷分析摘要.md": "# 载荷分析摘要\n\n等待仿真结果交付。"}
+  }),
+  node("verify", "核对工况", "human", "测试工程师", "许安", 291, 273, {
+    proc: "对照项目验收要求，核对工况清单。",
+    projectInput: "case-matrix.yaml", output: "工况复核记录.md", files: {"工况复核记录.md": "# 工况复核记录\n\n本次清单符合已确认的试验计划。"}
+  }),
+  node("review", "工程评审", "human", "项目经理", "周宁", 538, 273, {
+    proc: "评审载荷分析摘要和异常说明。记录结论和需要补算的工况。",
+    projectInput: "载荷分析摘要、工况复核记录", output: "工程评审结论.md", files: {"工程评审结论.md": "# 工程评审\n\n等待汇总结果。"}
+  })
+];
+const seedStatus = {prepare: "done", simulation: "external", summary: "blocked", verify: "done", review: "blocked"};
+const windEdges = [["prepare","simulation"],["prepare","verify"],["simulation","summary"],["summary","review"],["verify","review"]];
+const windFeedback = [["review","simulation"]];
+const db = {
+  projects: [
+    {id: "RD-024", name: "风电控制算法研发", owner: "周宁", description: "载荷仿真、工况复核与工程评审", members: 3, version: 3,
+      nodes: initialNodes, edges: structuredClone(windEdges), feedback: structuredClone(windFeedback),
+      runs: [{id: "RUN-008", time: "今天 14:32", version: 3, status: seedStatus, outputs: {}, history: [],
+        nodes: structuredClone(initialNodes), edges: structuredClone(windEdges), feedback: structuredClone(windFeedback),
+        round: 1, nodeRounds: {}, returns: [], artifacts: [],
+        jobs: {simulation: {reference:"SIM-2026-042",note:"输入版本已核对，算例已提交。",time:"14:32"}}}],
+      memories: [{title: "控制器版本基线", body: "本项目当前采用控制器 v0.8.2。外部仿真提交前须与模型 v2.4 核对。", source: "仿真输入 · 周宁", scope: "项目共享"},
+        {title: "异常工况记录", body: "失败工况保留作业编号与失败原因。补算结果单独交付，原始作业记录继续引用。", source: "工程评审 · 周宁", scope: "项目共享"}]},
+    {id: "RD-018", name: "控制器回归验证", owner: "许安", description: "版本回归、测试报告和交付确认", members: 2, version: 1, nodes: [
+      node("regression", "运行回归测试", "agent", "测试工程师", "Codex", 175, 178, {proc: "执行示例回归测试并保存报告。", output: "回归测试报告.md"}),
+      node("release", "确认测试结论", "human", "研发工程师", "林澈", 425, 178, {output: "验收结论", proc: "核对回归结果与验收标准。"})
+    ], edges: [["regression","release"]], runs: [], memories: []}
+  ],
+  cards: [
+    {id: "role-dev", name: "研发工程师", goal: "形成可审阅、可复现的研发成果", proc: "合理引用输入版本并发布可交接的成果。", projectInput: "需求说明、研发基线", output: "代码或设计成果、验证说明", harness: "Codex", model: "GPT-5.4", prompt: "根据任务输入完成实现，记录假设、产物与验证结果。", sandbox: "节点目录可写", skills: "工况清单整理", plugins: "项目文件"},
+    {id: "role-test", name: "测试工程师", goal: "独立验证交付物与验收条件", proc: "核对版本，执行测试并记录未通过的场景。", projectInput: "工况清单、验收标准", output: "测试报告、失败记录", harness: "DSH", model: "DeepSeek V4 Flash", prompt: "对照验收要求检查交付物并整理覆盖情况。", sandbox: "仅允许读取", skills: "测试报告整理", plugins: "项目文件"},
+    {id: "role-pm", name: "项目经理", goal: "明确交付并处理项目阻塞", proc: "组织评审，跟踪交付和延期。", projectInput: "交付物、风险和决策", output: "评审结论、待处理事项", harness: "Codex", model: "GPT-5.4", prompt: "", sandbox: "仅允许读取", skills: "", plugins: ""},
+    {id: "role-sim", name: "仿真工程师", goal: "按确认的模型、参数与工况完成计算", proc: "核对输入版本，在外部系统提交算例，登记作业编号并交付结果。", projectInput: "风机模型、控制器参数、工况清单", output: "仿真结果、异常清单", harness: "", model: "", prompt: "", sandbox: "节点目录可写", skills: "", plugins: ""}
+  ],
+  harnesses: [
+    {id: "codex", name: "Codex", protocol: "ACP", endpoint: "codex-acp · 服务端进程", capabilities: "会话、取消、用量", available: true},
+    {id: "dsh", name: "DSH", protocol: "ACP", endpoint: "dsh · 服务端进程", capabilities: "会话、取消、模型选择", available: true}
+  ],
+  models: [
+    {id: "openai", name: "OpenAI", model: "GPT-5.4", endpoint: "https://api.openai.com/v1", harness: "Codex"},
+    {id: "deepseek", name: "DeepSeek", model: "DeepSeek V4 Flash", endpoint: "https://api.deepseek.com", harness: "DSH"}
+  ],
+  events: [{time: "14:32", text: "林澈 登记仿真作业 SIM-2026-042", scope: "执行日志", project: "RD-024"}],
+  archive: [],
+  personal: {"个人笔记.md": "# 个人笔记\n\n记录本次任务的待确认事项。"}
+};
+const ui = {
+  page: "project", project: "RD-024", tab: "flow", node: "simulation", inspector: "settings",
+  tool: "select", source: null, selectedEdge: null, factor: 1, panX: 0, panY: 0, scale: 1, dash: "admin", employee: "林澈", sys: "roles",
+  workspaceNode: "simulation", workspaceFile: "node:仿真作业说明.md", chat: {}
+};
+const current = () => db.projects.find(project => project.id === ui.project);
+const activeRun = (project = current()) => project.runs[0];
+const getNode = (project = current(), id = ui.node) => project.nodes.find(item => item.id === id);
+const stateOf = (item, project = current()) => activeRun(project)?.status[item.id] || "idle";
+const nodeRound = (run,id) => run?.nodeRounds?.[id] || 1;
+const feedbackTargets = (edges,id) => (edges || []).filter(([from]) => from === id).map(([,to]) => to);
+const workState = status => ["ready","running","external"].includes(status);
+const runSummary = run => {
+  const states = Object.values(run.status);
+  const done = states.filter(status => status === "done").length;
+  const label = done === states.length ? "已完成" : states.includes("failed") ? "执行失败" : run.round > 1 ? "返工中" : "进行中";
+  return {done,length:states.length,label,tone:label === "返工中" ? "amber" : label === "执行失败" ? "red" : "green"};
+};
+const statuses = {
+  idle: ["未运行",""], blocked: ["等待输入",""], ready: ["待执行","blue"], running: ["进行中","blue"],
+  external: ["等待外部作业","amber"], done: ["已完成","green"], failed: ["执行失败","red"]
+};
+const badge = (text, tone = "", dot = false) => `<span class="badge ${tone}">${dot ? '<span class="dot"></span>' : ''}${esc(text)}</span>`;
+const statusBadge = status => badge(...statuses[status], true);
+const button = (text, action, icon, variant = "", props = "") => `<button type="button" class="button ${variant}" data-action="${action}" ${props}>${icon ? icons(icon) : ""}${esc(text)}</button>`;
+const flat = (label, action, icon, variant = "", props = "") =>
+  `<button type="button" class="flat ${variant}" data-action="${action}" title="${esc(label)}" aria-label="${esc(label)}" ${props}>${icons(icon)}</button>`;
+const field = (label, name, value = "", kind = "text", props = "") => `<label class="field">${esc(label)}${kind === "textarea"
+  ? `<textarea name="${name}" ${props}>${esc(value)}</textarea>`
+  : `<input type="${kind}" name="${name}" value="${esc(value)}" ${props}>`}</label>`;
+const select = (label, name, value, options) => `<label class="field">${esc(label)}<select name="${name}">${options.map(option => {
+  const [key, title] = Array.isArray(option) ? option : [option, option];
+  return `<option value="${esc(key)}"${value === key ? " selected" : ""}>${esc(title)}</option>`;
+}).join("")}</select></label>`;
+const tabs = (items, active, action) => `<div class="tabs" role="tablist">${items.map(([id,text,icon]) =>
+  `<button type="button" class="tab${active === id ? " active" : ""}" role="tab" aria-selected="${active === id}" data-action="${action}" data-id="${id}">${icon ? icons(icon) : ""}${text}</button>`
+).join("")}</div>`;
+const section = (title, description = "", tools = "") => `<div class="section-title"><div><h2>${esc(title)}</h2>${description ? `<p>${esc(description)}</p>` : ""}</div>${tools}</div>`;
+const hero = (title, detail, icon, actions = "", extra = "") => `<div class="hero"><div class="row hero-title">
+  <div class="hero-icon">${icons(icon)}</div><div class="hero-copy"><div class="row"><h1>${esc(title)}</h1>${extra}</div><p>${esc(detail)}</p></div></div>
+  ${actions ? `<div class="actions">${actions}</div>` : ""}</div>`;
+const table = (heads, rows, empty = "暂无记录") => `<div class="table-wrap"><table><thead><tr>${heads.map(head => `<th>${head}</th>`).join("")}</tr></thead><tbody>
+  ${rows.length ? rows.map(row => `<tr>${row.map(cell => `<td>${cell}</td>`).join("")}</tr>`).join("") : `<tr><td class="muted" colspan="${heads.length}">${empty}</td></tr>`}
+  </tbody></table></div>`;
+const escPath = item => `/projects/${current().id.toLowerCase()}/${item.type === "human" ? "human" : "agent"}/${item.role}/${item.id}/`;
+const labelOf = item => item.type === "human" ? "人工节点" : "Agent 节点";
+const typeIcon = item => item.type === "human" ? "user" : "bot";
+const byId = (id, project = current()) => project.nodes.find(item => item.id === id);
+const projectLink = project => button(project.name, "switch-project", null, "link", `data-id="${esc(project.id)}"`);
+
+function renderChrome() {
+  const project = current();
+  $("#sidebar").innerHTML = `<div class="identity"><div class="brand">${icons("brand")}</div><div><strong>研发协作</strong><small>项目与执行</small></div></div>
+    <div class="side-label">工作台</div>
+    ${navs.map(([id, icon, label]) => `<button class="nav ${ui.page === id ? "active" : ""}" type="button" data-action="navigate" data-id="${id}" title="${label}" aria-label="${label}" ${ui.page === id ? 'aria-current="page"' : ""}>${icons(icon)}<span>${label}</span><span class="nav-mark"></span></button>`).join("")}
+    <div class="side-heading">我的项目${flat("新建项目","new-project","plus","small")}</div>
+    <div class="projects-list">${db.projects.map((p, index) => `<button class="item ${p.id === project.id ? "current" : ""}" type="button" data-action="switch-project" data-id="${esc(p.id)}"><span class="project-dot ${index % 2 ? "second" : ""}"></span><span>${esc(p.name)}</span></button>`).join("")}</div>
+    <div class="side-bottom"><div class="demo-label"><i></i>交互原型 · 示例数据</div>
+    <div class="profile"><div class="avatar">周</div><div><strong>周宁</strong><small>项目管理员</small></div>${flat("切换看板视角","switch-view","down","small")}</div></div>`;
+  const currentLabel = navs.find(([id]) => id === ui.page)?.[2];
+  $("#topbar").innerHTML = `<div class="crumbs">${icons(navs.find(([id]) => id === ui.page)[1])}<span>${currentLabel}</span>
+    ${["project","workspace"].includes(ui.page) ? `${icons("chevron")}<strong>${esc(project.name)}</strong>` : ""}</div>
+    <div class="top-actions"><button class="top-search" type="button" data-action="search" aria-label="搜索项目和节点">${icons("search")}<span>搜索项目、节点</span><kbd>Ctrl K</kbd></button>
+    ${flat("查看通知","notifications","bell","notify")}</div>`;
+}
+
+function renderProject() {
+  const p = current();
+  const run = activeRun();
+  const summary = run && runSummary(run);
+  const start = button("保存草稿", "save-draft", null) + button("运行流水线", "run", "play", "primary");
+  return hero(p.name, `${p.id}　·　${p.description || "项目流水线"}　·　${p.members} 位成员`, "turbine", start, summary ? badge(summary.label, summary.tone, true) : badge("未运行")) +
+    tabs([["flow","流水线","flow"],["runs","运行记录","history"],["memories","项目记忆","memory"]], ui.tab, "project-tab") +
+    (ui.tab === "runs" ? renderRuns(p) : ui.tab === "memories" ? renderMemories(p) : renderFlow(p));
+}
+
+function renderFlow(p) {
+  const selected = getNode();
+  const run = activeRun();
+  const feedbackCount = p.feedback?.length || 0;
+  const edge = ui.selectedEdge;
+  return `<div class="flow-layout${selected ? "" : " full"}">
+    <section class="card flow" aria-label="流水线画布">
+      <div class="flow-head"><div class="row"><div class="title-icon">${icons("flow")}</div><div>
+        <strong>${p.id === "RD-024" ? "载荷仿真与结果评审" : "项目执行流程"}</strong>
+        <small>${p.nodes.length} 个节点 · ${p.edges.length} 条依赖${feedbackCount ? " · " + feedbackCount + " 条退回" : ""} · v${p.version}${p.dirty ? " · 有改动" : ""}</small>
+      </div></div>${button("添加节点","add-node","plus")}</div>
+      <div class="graph-view" id="graph" aria-label="节点与依赖">
+        <div class="world" id="world">${renderWorld(p)}</div>
+        <div class="compact-nodes" id="compact-nodes">${renderCompactNodes(p)}</div>
+        ${p.nodes.length ? "" : '<p class="empty">从「添加节点」开始配置流水线。</p>'}
+        <div class="graph-tools">
+          ${flat("选择或拖动节点","graph-tool","pointer",ui.tool === "select" ? "on" : "",'data-id="select"')}
+          ${flat("平移画布","graph-tool","hand",ui.tool === "pan" ? "on" : "",'data-id="pan"')}
+          ${flat("连接节点","graph-tool","link",ui.tool === "connect" ? "on" : "",'data-id="connect"')}
+          ${flat("连接评审退回路径","graph-tool","loop",ui.tool === "feedback" ? "on" : "",'data-id="feedback"')}
+        </div>
+        ${ui.tool === "connect" ? `<span class="graph-hint">${ui.source ? "选择下游节点" : "选择上游节点"}</span>` : ""}
+        ${ui.tool === "feedback" ? `<span class="graph-hint">${ui.source ? "选择退回目标" : "选择发起退回的人工节点"}</span>` : ""}
+        ${edge ? `<div class="graph-hint edge-controls"><span>${esc(byId(edge.from,p)?.name)} → ${esc(byId(edge.to,p)?.name)}</span>
+          ${button("删除连线","delete-edge",null,"danger")}${flat("取消选择连线","cancel-edge","close","small")}</div>` : ""}
+        <div class="zoom-tools">${flat("缩小","zoom-out","minus")}<span class="zoom-label" id="zoom">100%</span>${flat("放大","zoom-in","plus")}${flat("适应画布","fit","fit")}</div>
+        ${p.nodes.length ? `<div class="minimap" aria-hidden="true">${p.nodes.map(item => `<i class="mini-node ${item.id === ui.node ? "selected" : ""}" style="left:${Math.max(3,Math.min(69,item.x / 800 * 100))}%;top:${Math.max(5,Math.min(72,item.y / 450 * 100))}%"></i>`).join("")}</div>` : ""}
+      </div>
+      <div class="flow-foot"><div class="row"><span class="key"><i></i>Agent</span><span class="key human"><i></i>人工</span>
+        ${feedbackCount ? '<span class="key feedback"><i></i>评审退回</span>' : ""}</div>
+        <span>${run ? esc(progressText(run)) : "草稿 · 等待首次运行"}</span></div>
+    </section>
+    ${selected ? renderInspector(selected) : ""}
+  </div>`;
+}
+
+function progressText(run) {
+  const summary = runSummary(run);
+  return `${run.id}　·　第 ${run.round} 轮　·　${summary.done} / ${summary.length} 节点完成`;
+}
+
+function edgePath(from, to) {
+  if (Math.abs(to.x - from.x) < 70 && to.y > from.y) {
+    const start = [from.x + 102, from.y + 100];
+    const end = [to.x + 102, to.y];
+    return `M${start.join(" ")} C${start[0]} ${start[1]+35}, ${end[0]} ${end[1]-35}, ${end.join(" ")}`;
+  }
+  const start = [from.x + 204, from.y + 50];
+  const end = [to.x, to.y + 50];
+  const curve = Math.max(26, Math.abs(end[0] - start[0]) * .5);
+  return `M${start.join(" ")} C${start[0]+curve} ${start[1]}, ${end[0]-curve} ${end[1]}, ${end.join(" ")}`;
+}
+
+function renderEdges(p) {
+  const edge = ui.selectedEdge;
+  function draw(from,to,kind,path,style,marker) {
+    const selected = edge?.kind === kind && edge.from === from.id && edge.to === to.id;
+    const label = (kind === "feedback" ? "退回连线：" : "依赖连线：") + from.name + " → " + to.name;
+    return `<path class="edge ${style}${selected ? " selected" : ""}" d="${path}" marker-end="url(#${marker})"/>
+      ${ui.tool === "select" ? `<path class="edge-hit" d="${path}" role="button" tabindex="0" aria-label="${esc(label)}" aria-pressed="${selected}"
+        data-action="select-edge" data-kind="${kind}" data-from="${esc(from.id)}" data-to="${esc(to.id)}"><title>${esc(label)}</title></path>` : ""}`;
+  }
+  const ordinary = p.edges.map(([a,b]) => {
+    const from = byId(a,p), to = byId(b,p);
+    if (!from || !to) return "";
+    const near = a === ui.node || b === ui.node;
+    return draw(from,to,"normal",edgePath(from,to),near ? "near" : "",near ? "arrow-near" : "arrow-normal");
+  }).join("");
+  const feedback = (p.feedback || []).map(([a,b],index) => {
+    const from = byId(a,p), to = byId(b,p);
+    if (!from || !to) return "";
+    const x = from.x + 204;
+    const y = from.y + 43;
+    const end = to.x + 102;
+    const right = Math.max(...p.nodes.map(item => item.x + 204)) + 23 + index * 6;
+    const top = Math.max(12, Math.min(...p.nodes.map(item => item.y)) - 36 - index * 7);
+    const path = `M${x} ${y} H${right-7} Q${right} ${y} ${right} ${y-7} V${top+7} Q${right} ${top} ${right-7} ${top} H${end+8} Q${end} ${top} ${end} ${top+8} V${to.y}`;
+    return `${draw(from,to,"feedback",path,a === ui.node || b === ui.node ? "feedback near" : "feedback","arrow-feedback")}
+      ${index === 0 ? `<text class="feedback-label" x="${(right+end)/2}" y="${top+4}" text-anchor="middle">评审退回</text>` : ""}`;
+  }).join("");
+  return ordinary + feedback;
+}
+
+function renderWorld(p) {
+  return `<svg class="edges" viewBox="0 0 800 450" aria-label="流水线连线"><defs>
+    <marker id="arrow-near" markerWidth="6" markerHeight="7" refX="5" refY="3.5" orient="auto"><path d="M0 0L6 3.5 0 7Z" fill="#39947a"/></marker>
+    <marker id="arrow-normal" markerWidth="6" markerHeight="7" refX="5" refY="3.5" orient="auto"><path d="M0 0L6 3.5 0 7Z" fill="#9aada3"/></marker>
+    <marker id="arrow-feedback" markerWidth="6" markerHeight="7" refX="5.6" refY="3.5" orient="auto"><path d="M0 0L6 3.5 0 7Z" fill="#a7723d"/></marker></defs>
+    <g id="edge-paths">${renderEdges(p)}</g></svg>
+    ${p.nodes.map(item => `<button type="button" class="node${ui.node === item.id ? " selected" : ""}${ui.source === item.id ? " source" : ""}"
+      data-action="select-node" data-id="${esc(item.id)}" style="left:${item.x}px;top:${item.y}px;" aria-pressed="${ui.node === item.id}">
+      <span class="port left" aria-hidden="true"></span><span class="port right" aria-hidden="true"></span>
+      <span class="row node-top"><span class="node-icon ${item.type}">${icons(typeIcon(item))}</span><span>${labelOf(item)}</span></span>
+      <strong>${esc(item.name)}</strong>
+      <span class="node-foot"><small>${esc(item.type === "human" ? item.owner + " · " + item.role : item.harness + " · " + item.role)}</small>${statusBadge(stateOf(item,p))}</span>
+    </button>`).join("")}`;
+}
+
+function renderCompactNodes(p) {
+  return p.nodes.map(item => {
+    const parents = p.edges.filter(([,to]) => to === item.id).map(([id]) => byId(id,p)?.name).filter(Boolean);
+    const caption = parents.length ? "上游 · " + parents.join("、") : "起始节点 · " + item.role;
+    const targets = feedbackTargets(p.feedback,item.id).map(id => byId(id,p)?.name).filter(Boolean);
+    return `<button type="button" class="compact-node${ui.node === item.id ? " selected" : ""}${ui.source === item.id ? " source" : ""}" data-action="select-node" data-id="${esc(item.id)}" aria-pressed="${ui.node === item.id}">
+      <span class="row"><span class="node-icon ${item.type}">${icons(typeIcon(item))}</span><strong>${esc(item.name)}</strong>${statusBadge(stateOf(item,p))}</span>
+      <small>${esc(caption)}${targets.length ? esc("　退回 · " + targets.join("、")) : ""}</small></button>`;
+  }).join("");
+}
+
+function renderInspector(item) {
+  const roleOptions = [...new Set([...roles, ...db.cards.map(card => card.name), item.role])];
+  const inputs = current().edges.filter(([,to]) => to === item.id);
+  const job = activeRun()?.jobs?.[item.id];
+  const targets = feedbackTargets(current().feedback,item.id);
+  let content = "";
+  if (ui.inspector === "settings") {
+    content = field("节点名称","name",item.name,"text","required") +
+      `<div class="fields-2">${select("角色","role",item.role,roleOptions)}${item.type === "human" ? select("负责人","owner",item.owner,people) : select("Harness","harness",item.harness,[...new Set([...db.harnesses.map(h => h.name),item.harness])])}</div>` +
+      field("截止日期","due",item.due,"date") +
+      (item.type === "human" ? field("作业过程","proc",item.proc,"textarea",'rows="4"') +
+      (job?.reference ? `<div class="callout"><strong>外部作业 ${esc(job.reference)}</strong><br>${esc(job.note || "已登记")} · ${esc(job.time)}</div>` : "") :
+      select("角色卡预设","preset","",[["","自定义或加载预设"], ...db.cards.map(card => [card.id,card.name])]) +
+      select("模型","model",item.model,[...new Set([...db.models.map(model => model.model),item.model])]) +
+      field("Prompt","prompt",item.prompt,"textarea") +
+      select("沙箱权限","sandbox",item.sandbox,["节点目录可写","仅允许读取"]) +
+      field("Skills","skills",item.skills) + field("Plugins","plugins",item.plugins));
+  } else if (ui.inspector === "data") {
+    content = field("输入","projectInput",item.projectInput,"textarea") + field("必交输出","output",item.output,"textarea") +
+      `<div class="callout"><strong>上游依赖</strong><br>${inputs.length ? inputs.map(([id]) => esc(byId(id)?.name)).join("、") : "从项目资料读取或运行时填写"}</div>` +
+      (inputs.length ? `<div style="margin-top:8px">${inputs.map(([id]) => button("移除 " + byId(id)?.name, "unlink", null, "danger", `data-id="${esc(id)}"`)).join(" ")}</div>` : "") +
+      (targets.length ? `<div class="callout" style="margin-top:8px"><strong>评审退回目标</strong><br>${targets.map(id => esc(byId(id)?.name)).join("、")}</div>
+        <div style="margin-top:8px">${targets.map(id => button("移除退回至 " + byId(id)?.name,"unlink-feedback",null,"danger",`data-id="${esc(id)}"`)).join(" ")}</div>` : "");
+  } else {
+    content = `<div class="callout"><strong>节点私有目录</strong><code class="file-path">${esc(escPath(item))}</code>
+      <strong>项目共享目录</strong><code class="file-path">/projects/${esc(current().id.toLowerCase())}/shared/</code>
+      ${item.type === "agent" ? "记忆范围：本节点私有记忆、项目公共记忆。" : "员工可从工作区访问已授权的目录。"}</div>`;
+  }
+  return `<aside class="card inspector" aria-label="节点配置">
+    <div class="panel-head"><div class="row">${icons("tune")}<strong>节点配置</strong></div>${flat("收起节点配置","close-inspector","close")}</div>
+    <div class="row node-header"><div class="node-type-icon ${item.type}">${icons(typeIcon(item))}</div><div><h2>${esc(item.name)}</h2><small>${labelOf(item)}　·　${esc(item.role)}</small></div></div>
+    ${tabs([["settings","配置"],["data","输入 / 输出"],["directory","工作目录"]],ui.inspector,"inspector-tab")}
+    <div class="panel-body"><form id="node-form">${content}</form></div>
+    <div class="panel-footer">${flat("移除节点","delete-node","dots")}${button("打开工作区","open-workspace","arrow")}${ui.inspector !== "directory" ? button("保存节点","save-node",null,"primary") : ""}</div>
+  </aside>`;
+}
+
+function renderRuns(p) {
+  const rows = p.runs.map(run => {
+    const summary = runSummary(run);
+    return [esc(run.id), "v" + run.version, esc(run.time), "第 " + run.round + " 轮", badge(summary.label, summary.tone, true),
+      `${summary.done} / ${summary.length}`, button("查看记录","run-details","arrow","link",`data-id="${esc(run.id)}"`)];
+  });
+  return `<section class="card">${section("流水线运行记录","查看当前轮次、退回原因和各轮成果。")}
+    ${table(["运行编号","流程版本","启动时间","轮次","状态","完成节点",""],rows,"还没有运行。点击「运行流水线」启动一次示例。")}</section>`;
+}
+
+function renderMemories(p) {
+  const memories = p.memories.concat(p.nodes.filter(item => item.type === "agent").map(item => ({
+    title: item.name, body: item.memory || "已记住本节点所使用的输入版本与最近一次执行的约定。",
+    source: item.harness, scope: "Agent 私有"
+  })));
+  return `<div class="stack"><div class="card">${section("项目记忆","共享约定面向项目成员，Agent 私有记忆绑定到节点。",button("发布记忆","new-memory","plus","primary"))}</div>
+    <div class="memo-grid">${memories.map(entry => `<article class="card memo">${badge(entry.scope,entry.scope === "项目共享" ? "green" : "purple")}
+      <h3>${esc(entry.title)}</h3><p>${esc(entry.body)}</p><small>${esc(entry.source)}</small></article>`).join("")}</div></div>`;
+}
+
+const metric = (label, value, detail, icon) => `<article class="card metric"><div class="row"><span>${label}</span>${icons(icon)}</div><b>${value}</b><small>${detail}</small></article>`;
+const allNodes = () => db.projects.flatMap(project => project.nodes.map(item => ({project, item, status: stateOf(item,project)})));
+
+function renderDashboard() {
+  const entries = allNodes();
+  const ongoing = entries.filter(row => ["running","external"].includes(row.status));
+  const complete = entries.filter(row => row.status === "done");
+  const head = hero("研发看板", "查看计划、阻塞、任务分派与执行资源", "grid", button("新建项目","new-project","plus","primary"));
+  const view = tabs([["admin","管理员视图","grid"],["employee","员工视图","user"]],ui.dash,"dashboard-tab");
+  if (ui.dash === "employee") {
+    const human = entries.filter(row => row.item.type === "human" && row.item.owner === ui.employee);
+    const cards = [["待办", human.filter(row => ["idle","blocked","ready","failed"].includes(row.status))],
+      ["进行中", human.filter(row => ["running","external"].includes(row.status))],
+      ["已完成", human.filter(row => row.status === "done")]];
+    return head + view + `<div class="stack"><div class="employee-filter">${select("员工","employee-view",ui.employee,people)}</div><div class="kanban">${cards.map(([name, tasks]) => `<section class="kanban-col"><h2>${name}${badge(tasks.length)}</h2>
+      ${tasks.map(({project,item,status}) => `<button type="button" class="task" data-action="task" data-id="${esc(item.id)}" data-project="${esc(project.id)}">
+      <small>${esc(project.name)}${nodeRound(activeRun(project),item.id) > 1 ? " · 第 " + nodeRound(activeRun(project),item.id) + " 轮" : ""}</small><strong>${esc(item.name)}</strong><small>${esc(item.owner)} · ${esc(item.role)}</small>
+      <span class="row">${statusBadge(status)}<small>截止 ${esc(item.due || "未设定")}</small></span></button>`).join("") || '<p class="empty">暂无任务</p>'}</section>`).join("")}</div></div>`;
+  }
+  const projects = db.projects.map(p => {
+    const run = activeRun(p), summary = run && runSummary(run);
+    return [projectLink(p),esc(p.owner),summary ? `${summary.done} / ${summary.length}` : `0 / ${p.nodes.length}`,
+      summary ? badge(summary.label,summary.tone,true) : badge("待启动")];
+  });
+  const workers = [...new Set(entries.map(({item}) => item.type === "human" ? item.owner : item.harness))].map(owner => {
+    const mine = entries.filter(({item}) => (item.type === "human" ? item.owner : item.harness) === owner);
+    return [esc(owner),mine.some(({item}) => item.type === "agent") ? badge("Harness","purple") : badge("员工","blue"),
+      mine.filter(row => row.status !== "done").length, mine.filter(row => row.status === "done").length];
+  });
+  const gantt = current().nodes.slice(0, 7).map((item, index) => {
+    const start = 2 + Math.min(index, 4), end = Math.min(7,start + 2);
+    const status = stateOf(item);
+    return `<div class="timeline-line"><strong>${esc(item.name)}</strong><i class="gantt-bar ${status === "external" ? "wait" : status === "done" ? "" : "plan"}" style="grid-column:${start}/${end}" aria-label="${esc(statuses[status][0])}"></i></div>`;
+  });
+  return head + view + `<div class="stack">
+    <div class="metric-grid">${metric("项目总数",db.projects.length,"管理员可见的项目","folder")}
+      ${metric("进行中节点",ongoing.length,"含等待外部作业的节点","clock")}
+      ${metric("已完成节点",complete.length,"当前运行的交付记录","check")}
+      ${metric("待接续节点",entries.filter(row => ["blocked","ready"].includes(row.status)).length,"等待输入或待认领","flow")}</div>
+    <div class="two-col">
+      <section class="card">${section("项目甘特图", current().name)}
+        <div class="timeline"><div class="timeline-line"><span>节点</span><span>12/09</span><span>12/10</span><span>12/11</span><span>12/12</span><span>12/13</span></div>
+          ${gantt.join("") || '<p class="empty">为项目创建节点后显示示例排期。</p>'}</div></section>
+      <section class="card">${section("系统资源","示例指标 · 外部计算通过回传更新")}
+        <div class="resources">${[["CPU",32],["内存",57],["存储",26]].map(([label,value]) => `<div class="resource"><span>${label}</span><div class="track"><i style="width:${value}%"></i></div><b>${value}%</b></div>`).join("")}
+        <div class="resource"><span>外部仿真</span>${badge("未上报资源用量","amber")}</div></div></section>
+    </div>
+    <div class="two-col"><section class="card">${section("项目进展")}${table(["项目","负责人","节点完成","状态"],projects)}</section>
+      <section class="card">${section("员工和 Agent 执行指标")}${table(["执行者","类型","待完成","已完成"],workers)}</section></div></div>`;
+}
+
+function editAction(action, id, label = "编辑") {
+  return button(label,action,null,"link",`data-id="${esc(id)}"`);
+}
+
+function renderSystem() {
+  const title = hero("系统设置","管理角色卡、Harness、模型和执行记录","gear");
+  const nav = tabs([["roles","角色卡","user"],["harness","Harness","cpu"],["models","模型","cube"],["logs","日志统计","history"]],ui.sys,"system-tab");
+  const archived = db.archive.filter(entry => entry.status === "pending");
+  let content = "";
+  if (ui.sys === "roles") {
+    const tools = `<div class="row">${button("生成角色卡","generate-role","spark")}${button("添加角色卡","role-editor","plus","primary")}</div>`;
+    content = section("角色卡预设","员工与 Agent 按同一套职责定义领取工作。",tools) +
+      table(["角色","目标","默认 Harness","模型","操作"],db.cards.map(entry => [
+        esc(entry.name),esc(entry.goal),esc(entry.harness || "—"),esc(entry.model || "—"),editAction("role-editor",entry.id)
+      ]));
+  } else if (ui.sys === "harness") {
+    content = section("Harness 接入","管理 Agent 执行适配器。下方为示例连接配置。",button("添加 Harness","harness-editor","plus","primary")) +
+      table(["名称","协议","运行入口","可用能力","操作"],db.harnesses.map(entry => [
+        esc(entry.name),badge(entry.protocol,"purple"),esc(entry.endpoint),esc(entry.capabilities),
+        `<div class="row">${editAction("harness-editor",entry.id)}${editAction("test-harness",entry.id,"模拟测试")}</div>`
+      ]));
+  } else if (ui.sys === "models") {
+    content = section("模型与供应商","管理供应商、默认模型、连接配置和 Harness 绑定。",button("添加模型","model-editor","plus","primary")) +
+      table(["供应商","模型","服务地址","Harness","操作"],db.models.map(entry => [
+        esc(entry.name),esc(entry.model),esc(entry.endpoint),esc(entry.harness),
+        `<div class="row">${editAction("model-editor",entry.id)}${editAction("test-model",entry.id,"模拟测试")}</div>`
+      ]));
+  } else {
+    const rows = db.events.map(entry => [esc(entry.time),badge(entry.scope,entry.scope === "管理审计" ? "amber" : "green"),esc(entry.project),esc(entry.text)]);
+    content = section("系统日志",`${rows.length} 条执行与管理记录`) + table(["时间","类别","项目","事件"],rows);
+  }
+  const requests = archived.length ? `<section class="card">${section("目录删除审批")}${table(["项目","目录","状态","操作"],archived.map(entry => [
+    esc(entry.project),esc(entry.name),badge("待管理员批准","amber"),
+    `<div class="row">${editAction("approve-archive",entry.id,"批准删除")}${editAction("keep-archive",entry.id,"保留归档")}</div>`
+  ]))}</section>` : "";
+  return title + nav + `<div class="stack"><section class="card">${content}</section>${requests}</div>`;
+}
+
+function workspaceFiles(item) {
+  const shared = { "项目规范.md": "# 风电项目协作规范\n\n- 使用版本化输入。\n- 仿真结果在节点交付后进入共享目录。\n- 外部作业记录须包含作业编号和运行结论。", ...(current().files || {}) };
+  return {node: item?.files || {}, personal: db.personal, shared};
+}
+
+function fileAt(item) {
+  const groups = workspaceFiles(item);
+  const split = ui.workspaceFile.indexOf(":");
+  const group = ui.workspaceFile.slice(0,split), name = ui.workspaceFile.slice(split+1);
+  return {group, name, content: groups[group]?.[name] ?? ""};
+}
+
+function renderWorkspace() {
+  const p = current();
+  const item = getNode(p,ui.workspaceNode);
+  const groups = workspaceFiles(item);
+  const file = fileAt(item);
+  const run = activeRun(), status = item ? stateOf(item) : "idle";
+  const job = item ? run?.jobs?.[item.id] : null;
+  const rework = item ? reworkForNode(run,item.id) : null;
+  const isReview = item && feedbackTargets(run?.feedback,item.id).length > 0;
+  const canSubmit = item?.type === "human" && workState(status);
+  const workspaceId = chatKey(p,run,item);
+  const logs = ui.chat[workspaceId] || [
+    {text: item ? `当前上下文为「${item.name}」。可检查输入、查看交付要求，或询问如何记录外部作业。` : "请选择一个任务，以查看任务上下文。"}
+  ];
+  const tree = (name,group) => `<div class="folder">${icons("folder")}${name}</div>
+    ${Object.keys(groups[group]).map(filename => {
+      const path = group + ":" + filename;
+      return `<button class="file ${ui.workspaceFile === path ? "active" : ""}" type="button" data-action="file" data-id="${esc(path)}">${icons("file")}<span>${esc(filename)}</span></button>`;
+    }).join("")}`;
+  const due = item?.due ? `截止 ${item.due}` : "截止未设定";
+  const actions = [
+    button("返回流水线","return-flow","back"),
+    canSubmit && !isReview ? button("更新进度","update-work","clock") : "",
+    canSubmit && isReview ? button("退回返工","return-work","loop","danger") : "",
+    canSubmit ? button(isReview ? "通过评审" : "提交成果","deliver","check","primary") : "",
+    item && status === "failed" ? button("重试节点","retry","play","primary") : ""
+  ].join("");
+  const round = item && run?.status[item.id] ? "　·　第 " + nodeRound(run,item.id) + " 轮" : "";
+  return hero(item?.name || "我的工作区",item ? `${p.name}　·　${item.type === "human" ? item.owner : item.harness}　·　${item.role}${round}　·　${due}` : p.name,
+    "panel",actions,item ? statusBadge(status) : "") +
+    (rework ? `<div class="rework-note"><strong>第 ${rework.round} 轮 · 返工要求</strong><span>${esc(rework.reason)}</span>
+      ${button("打开返工单","file","file","link",`data-id="${esc("shared:" + rework.file)}"`)}</div>` : "") +
+    `<div class="card workspace${rework ? " rework" : ""}">
+      <aside class="ws-files"><div class="ws-head"><strong>工作目录</strong>${flat("新建文本文件","new-file","plus","small")}</div><div class="tree">
+        ${item ? tree("节点私有目录","node") : ""}${tree("项目共享目录","shared")}${tree("个人工作目录","personal")}
+      </div></aside>
+      <section class="ws-edit"><div class="ws-head"><div class="row">${icons("file")}<strong>${esc(file.name || "选择文件")}</strong>${file.group === "shared" ? badge("共享成果","green") : ""}</div>
+        ${file.group !== "shared" && file.name ? button("保存文件","save-file",null,"link") : ""}
+      </div><textarea class="editor" id="editor" aria-label="文件内容" spellcheck="false" ${file.group === "shared" || !file.name ? "readonly" : ""}>${esc(file.content)}</textarea>
+      <div class="ws-bottom"><span>${esc(file.name ? (file.group === "node" && item ? escPath(item) : file.group === "shared" ? "/shared/" : "/personal/") + file.name : "")}</span>
+        ${job?.reference ? badge(job.reference,"amber") : badge("UTF-8")}</div></section>
+      <aside class="ws-chat"><div class="ws-head"><div class="row">${icons("bot")}<strong>Agent 对话</strong></div>${badge("模拟会话","purple")}</div>
+        <div class="messages">${logs.map(message => `<div class="message ${message.mine ? "mine" : ""}">${esc(message.text)}</div>`).join("")}</div>
+        <form class="chat-compose" id="chat-form"><textarea aria-label="发给 Agent 的消息" name="message" placeholder="询问当前节点的输入或交付要求" required></textarea>
+          <div class="row"><small class="muted">${item?.type === "agent" ? esc(item.harness) : "当前任务上下文"}</small><button class="button primary" type="submit">${icons("send")}发送</button></div></form>
+      </aside>
+    </div>`;
+}
+
+function renderPage() {
+  renderChrome();
+  const views = {project: renderProject, dashboard: renderDashboard, workspace: renderWorkspace, system: renderSystem};
+  $("#page").innerHTML = views[ui.page]();
+  fitGraph();
+  const messages = $(".messages");
+  if (messages) messages.scrollTop = messages.scrollHeight;
+}
+
+function fitGraph() {
+  const graph = $("#graph"), world = $("#world");
+  if (!graph || !world) return;
+  const full = current().nodes.reduce((dims,item) => [Math.max(dims[0],item.x + 235), Math.max(dims[1],item.y + 120)], [800,450]);
+  const fit = Math.min((graph.clientWidth - 28) / full[0], (graph.clientHeight - 22) / full[1], 1.18);
+  const scale = Math.max(.18,fit) * ui.factor;
+  const left = (graph.clientWidth - full[0] * scale) / 2 + ui.panX;
+  const top = (graph.clientHeight - full[1] * scale) / 2 + ui.panY;
+  Object.assign(world.style,{left:left + "px",top:top + "px",transform:`scale(${scale})`});
+  ui.scale = scale;
+  $("#zoom").textContent = Math.round(scale * 100) + "%";
+}
+
+function changePage(page) {
+  ui.page = page;
+  if (page === "workspace" && !getNode(current(),ui.workspaceNode)) {
+    setWorkspace(current().nodes[0]);
+  }
+  renderPage();
+  window.scrollTo(0,0);
+}
+
+function setWorkspace(item) {
+  ui.workspaceNode = item?.id || null;
+  const first = Object.keys(item?.files || {})[0];
+  const rework = item ? reworkForNode(activeRun(),item.id) : null;
+  ui.workspaceFile = rework ? "shared:" + rework.file : first ? "node:" + first : "personal:个人笔记.md";
+}
+
+function reworkForNode(run,id) {
+  return run?.returns.find(entry => entry.round === nodeRound(run,id) && entry.affected.includes(id));
+}
+
+function chatKey(p,run,item) {
+  return [p.id,run?.id,item?.id,nodeRound(run,item?.id)].join(":");
+}
+
+function switchProject(id, page = "project") {
+  ui.project = id;
+  ui.node = current().nodes[0]?.id || null;
+  ui.tab = "flow";
+  ui.inspector = "settings";
+  ui.tool = "select";
+  ui.source = null;
+  ui.selectedEdge = null;
+  resetView();
+  setWorkspace(current().nodes.find(item => item.type === "human") || current().nodes[0]);
+  changePage(page);
+}
+
+function resetView() {
+  ui.factor = 1;
+  ui.panX = 0;
+  ui.panY = 0;
+}
+
+let toastTimer;
+function notify(message) {
+  const toast = $("#toast");
+  toast.textContent = message;
+  toast.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { toast.hidden = true; }, 2800);
+}
+
+function log(text,scope = "执行日志",project = current().id) {
+  db.events.unshift({time: stamp(),text,scope,project});
+}
+
+function modal(title, content, submit = null, confirm = "确认", danger = false) {
+  const dialog = $("#dialog");
+  if (dialog.open) dialog.close();
+  dialog.innerHTML = `<form id="dialog-form"><div class="panel-head"><h2 id="dialog-title">${esc(title)}</h2>${flat("关闭","close-dialog","close")}</div>
+    <div class="dialog-body">${content}</div>
+    <div class="dialog-foot">${button(submit ? "取消" : "关闭","close-dialog")} ${submit ? `<button type="submit" class="button ${danger ? "danger" : "primary"}">${esc(confirm)}</button>` : ""}</div>
+    </form>`;
+  const form = $("#dialog-form");
+  form.addEventListener("submit",event => {
+    event.preventDefault();
+    if (!submit) return;
+    const result = submit(Object.fromEntries(new FormData(form)));
+    if (result !== false && dialog.open) dialog.close();
+  });
+  dialog.showModal();
+}
+
+function showNewProject() {
+  modal("新建项目",field("项目名称","name","","text","required") + field("项目描述","description","","textarea") + select("项目负责人","owner","周宁",people),
+    ({name,description,owner}) => {
+      if (!name.trim()) return false;
+      const id = "RD-" + (25 + db.projects.length);
+      db.projects.push({id,name:name.trim(),description,owner,members:1,version:1,nodes:[],edges:[],feedback:[],runs:[],memories:[]});
+      switchProject(id);
+      log("创建项目 " + name,"管理审计");
+      notify("项目已创建，可以添加节点");
+    },"创建项目");
+}
+
+function showNewNode() {
+  modal("添加节点",field("节点名称","name","","text",'required placeholder="例如：复核运行结论"') +
+    select("执行类型","type","human",[["human","人工节点"],["agent","Agent 节点"]]) +
+    select("角色","role","研发工程师",[...new Set([...roles,...db.cards.map(entry => entry.name)])]),
+    ({name,type,role}) => {
+      if (!name.trim()) return false;
+      const p = current();
+      const slots = [[44,178],[291,98],[538,98],[291,273],[538,273],[44,352],[785,98],[785,273]];
+      const [x,y] = slots.find(([left,top]) => p.nodes.every(item => Math.abs(item.x-left) > 160 || Math.abs(item.y-top) > 95)) || [45 + p.nodes.length * 38,420];
+      const item = node(uid(),name.trim(),type,role,type === "human" ? "周宁" : "Codex",x,y,
+        {files:{"工作说明.md":"# " + name.trim() + "\n\n## 输入\n\n## 执行过程\n\n## 交付成果\n"}});
+      const preset = db.cards.find(card => card.name === role);
+      if (preset) applyPreset(item,preset);
+      p.nodes.push(item);
+      ui.node = item.id;
+      ui.inspector = "settings";
+      p.dirty = true;
+      renderPage();
+      log("建立节点工作目录 " + item.name,"管理审计");
+      notify("节点与私有目录已创建");
+    },"创建节点");
+}
+
+function applyPreset(item,preset) {
+  for (const key of ["projectInput","proc","output"]) item[key] = preset[key] || "";
+  if (item.type === "agent") {
+    for (const key of ["harness","model","prompt","sandbox","skills","plugins"]) {
+      if (preset[key] || ["prompt","skills","plugins"].includes(key)) item[key] = preset[key] || "";
+    }
+    item.owner = item.harness;
+  }
+  item.role = preset.name;
+}
+
+function saveNode() {
+  const form = $("#node-form"), item = getNode();
+  if (!form || !item || !form.reportValidity()) return;
+  const data = Object.fromEntries(new FormData(form));
+  if (data.name !== undefined && !data.name.trim()) return notify("请输入节点名称");
+  delete data.preset;
+  Object.assign(item,data);
+  if (item.type === "agent") item.owner = item.harness;
+  current().dirty = true;
+  log("保存节点配置 " + item.name,"管理审计");
+  renderPage();
+  notify("已保存节点配置");
+}
+
+function hasPath(edges, from, to, seen = new Set()) {
+  if (from === to) return true;
+  if (seen.has(from)) return false;
+  seen.add(from);
+  return edges.some(([a,b]) => a === from && hasPath(edges,b,to,seen));
+}
+
+function selectNode(id) {
+  ui.selectedEdge = null;
+  if (!["connect","feedback"].includes(ui.tool)) {
+    ui.node = id;
+    ui.inspector = "settings";
+    renderPage();
+    return;
+  }
+  if (ui.source === null) {
+    if (ui.tool === "feedback" && byId(id)?.type !== "human") return notify("请选择发起退回的人工节点");
+    ui.source = id;
+    renderPage();
+    return;
+  }
+  const p = current();
+  if (ui.source === id) return notify("请选择另一个节点作为下游");
+  if (ui.tool === "feedback") return addFeedback(p,ui.source,id);
+  if (p.edges.some(([a,b]) => a === ui.source && b === id)) return notify("这两个节点已连接");
+  if (hasPath(p.edges,id,ui.source)) {
+    if (byId(ui.source,p)?.type !== "human") return notify("评审退回请从人工节点发起");
+    const from = ui.source;
+    return modal("添加评审退回连线",`<p class="callout">${esc(byId(from,p).name)}评审退回时，重新从「${esc(byId(id,p).name)}」开始作业。</p>`,
+      () => addFeedback(p,from,id),"添加退回连线");
+  }
+  p.edges.push([ui.source,id]);
+  ui.node = id;
+  ui.source = null;
+  ui.tool = "select";
+  ui.inspector = "data";
+  p.dirty = true;
+  renderPage();
+  notify("已经绑定上游依赖");
+}
+
+function addFeedback(p,from,to) {
+  if (!hasPath(p.edges,to,from)) {
+    notify("请选择位于该评审节点上游的退回目标");
+    return false;
+  }
+  p.feedback ||= [];
+  if (p.feedback.some(([a,b]) => a === from && b === to)) {
+    notify("这条评审退回连线已存在");
+    return false;
+  }
+  p.feedback.push([from,to]);
+  p.dirty = true;
+  ui.source = null;
+  ui.tool = "select";
+  ui.node = from;
+  ui.inspector = "data";
+  renderPage();
+  notify("已添加评审退回连线");
+}
+
+function pruneFeedback(p) {
+  const before = p.feedback?.length || 0;
+  p.feedback = (p.feedback || []).filter(([from,to]) => byId(from,p) && byId(to,p) && hasPath(p.edges,to,from));
+  return before - p.feedback.length;
+}
+
+function removeConnection(kind,from,to) {
+  const p = current();
+  const key = kind === "feedback" ? "feedback" : "edges";
+  const connections = p[key] || [];
+  p[key] = connections.filter(([a,b]) => from !== a || to !== b);
+  if (connections.length === p[key].length) return;
+  const removed = key === "edges" ? pruneFeedback(p) : 0;
+  ui.selectedEdge = null;
+  p.dirty = true;
+  renderPage();
+  notify(removed ? `已删除依赖连线及 ${removed} 条失去上游路径的退回连线` : "已删除连线");
+}
+
+function showRemoveNode() {
+  const item = getNode(), p = current();
+  if (!item) return;
+  modal("移除节点",
+    `<p class="callout">${esc(item.name)}将从当前流程草稿移除。可保留目录归档，或提交目录清理申请，交管理员审批。</p>` +
+    select("目录处理","archive","keep",[["keep","保留并归档"],["pending","申请清理目录"]]),
+    ({archive}) => {
+      db.archive.unshift({id:uid(),project:p.id,name:escPath(item),node:item,status:archive});
+      p.nodes = p.nodes.filter(candidate => candidate.id !== item.id);
+      p.edges = p.edges.filter(pair => !pair.includes(item.id));
+      pruneFeedback(p);
+      ui.node = p.nodes[0]?.id || null;
+      ui.selectedEdge = null;
+      p.dirty = true;
+      log("移除节点 " + item.name + (archive === "pending" ? "，目录待审批" : "，保留目录"),"管理审计");
+      renderPage();
+      notify(archive === "pending" ? "已提交目录清理申请" : "节点已移除，目录已归档");
+    },"移除节点",true);
+}
+
+function saveDraft() {
+  const p = current();
+  if (p.dirty) p.version++;
+  p.dirty = false;
+  renderPage();
+  notify("已保存草稿 v" + p.version);
+}
+
+function showRun() {
+  const p = current();
+  if (!p.nodes.length) return notify("请先在流水线上添加节点");
+  modal("运行流水线",
+    `<p class="callout">将使用「${esc(p.name)}」的当前配置。Agent 节点使用模拟执行，人工节点在工作区回填进度与成果。</p>` +
+    select("运行场景","scenario","success",[["success","正常交接"],["failure","模拟一次 Harness 故障"]]),
+    ({scenario}) => {
+      if (p.dirty) p.version++;
+      p.dirty = false;
+      const previous = activeRun(p);
+      const index = previous ? Number(previous.id.slice(4)) + 1 : 1;
+      const run = {
+        id: "RUN-" + String(index).padStart(3,"0"), version: p.version, time: "今天 " + stamp(),
+        nodes: structuredClone(p.nodes), edges: structuredClone(p.edges), feedback: structuredClone(p.feedback || []),
+        history: [], outputs: {}, jobs: {}, round: 1, nodeRounds: {}, returns: [], artifacts: [],
+        status: Object.fromEntries(p.nodes.map(item => [item.id,"blocked"])),
+        failId: scenario === "failure" ? p.nodes.find(item => item.harness === "DSH" && item.type === "agent")?.id || p.nodes.find(item => item.type === "agent")?.id : null
+      };
+      p.runs.unshift(run);
+      log("启动 " + run.id,"执行日志",p.id);
+      advance(p,run);
+      renderPage();
+      notify(run.id + " 已启动");
+    },"开始运行");
+}
+
+function haveInputs(run,id) {
+  return run.edges.filter(([,to]) => to === id).every(([from]) => run.status[from] === "done");
+}
+
+function advance(p,run) {
+  for (const item of run.nodes) {
+    if (run.status[item.id] !== "blocked" || !haveInputs(run,item.id)) continue;
+    if (item.type === "human") {
+      run.status[item.id] = "ready";
+    } else {
+      run.status[item.id] = "running";
+      const round = nodeRound(run,item.id);
+      window.setTimeout(() => finishMockAgent(p,run,item,round),1100);
+    }
+  }
+}
+
+function recordRunEvent(run,item,outcome,detail = "") {
+  run.history.push({name:item.name, outcome, detail, round:nodeRound(run,item.id), time:stamp()});
+}
+
+function finishMockAgent(p,run,item,round) {
+  if (run.status[item.id] !== "running" || nodeRound(run,item.id) !== round) return;
+  if (run.failId === item.id) {
+    run.status[item.id] = "failed";
+    run.failId = null;
+    recordRunEvent(run,item,"模拟 Harness 超时");
+    log(item.name + " 模拟执行失败","执行日志",p.id);
+  } else {
+    run.status[item.id] = "done";
+    const rework = reworkForNode(run,item.id);
+    const context = rework ? "\n\n本轮返工要求：" + rework.reason : "";
+    publishOutput(p,run,item,"模拟生成的成果，来自 " + item.harness + "。\n\n交付要求：" + item.output + context);
+    recordRunEvent(run,item,"成果已发布");
+    log(item.name + " 已交付模拟成果","执行日志",p.id);
+    advance(p,run);
+  }
+  if (p.id !== ui.project || activeRun(p) !== run) return;
+  if (ui.page === "project" && ui.tab === "flow" && $("#world") && !$("#dialog").open) {
+    $("#world").innerHTML = renderWorld(p);
+    $("#compact-nodes").innerHTML = renderCompactNodes(p);
+    const progress = $(".flow-foot > span:last-child");
+    if (progress) progress.textContent = progressText(run);
+  } else if (ui.page !== "workspace" && !$("#dialog").open) {
+    renderPage();
+  }
+  notify(item.name + (run.status[item.id] === "failed" ? " 执行失败，可在工作区重试" : " 已交付模拟成果"));
+}
+
+function publishOutput(p,run,item,body) {
+  const round = nodeRound(run,item.id);
+  const title = `${item.name}-${run.id}-R${round}-${item.id}.md`;
+  const inputs = run.edges.filter(([,to]) => to === item.id).map(([from]) => run.outputs[from]).filter(Boolean);
+  p.files ||= {};
+  p.files[title] = "# " + item.name + "\n\n" + run.id + " · 第 " + round + " 轮\n\n" + body +
+    (inputs.length ? "\n\n## 上游成果\n" + inputs.map(name => "- " + name).join("\n") : "");
+  run.outputs[item.id] = title;
+  run.artifacts.push({item:item.name, round, file:title});
+}
+
+function showRunDetails(id) {
+  const p = current(), run = p.runs.find(entry => entry.id === id);
+  if (!run) return;
+  const rows = Object.entries(run.status).map(([itemId,status]) => {
+    const item = run.nodes?.find(candidate => candidate.id === itemId) || byId(itemId,p);
+    return [esc(item?.name || "已移除节点"),"第 " + nodeRound(run,itemId) + " 轮",statusBadge(status),esc(run.outputs[itemId] || "—")];
+  });
+  modal(run.id + " · 第 " + run.round + " 轮",table(["节点","轮次","状态","当前成果"],rows) +
+    (run.returns.length ? `<div class="stack" style="margin-top:12px"><strong>评审退回记录</strong>${run.returns.map(entry => `<div class="callout">
+      <strong>第 ${entry.round} 轮 · ${esc(entry.fromName)} → ${esc(entry.toName)}</strong><br>${esc(entry.reason)}<br>
+      ${button("查看返工单","inspect-output","file","link",`data-id="${esc(entry.file)}"`)}</div>`).join("")}</div>` : "") +
+    (run.artifacts.length ? `<div class="stack" style="margin-top:12px"><strong>各轮交付成果</strong>
+      ${table(["节点","轮次","交付文件"],run.artifacts.map(entry => [esc(entry.item), "第 " + entry.round + " 轮",
+        button("查看文件","inspect-output","file","link",`data-id="${esc(entry.file)}"`)]))}</div>` : "") +
+    (run.history.length ? `<div class="stack" style="margin-top:12px"><strong>本次执行事件</strong>${run.history.map(event => `<p class="callout">${esc(event.time)} · 第 ${event.round || 1} 轮 · ${esc(event.name)} · ${esc(event.outcome)}${event.detail ? "<br>" + esc(event.detail) : ""}</p>`).join("")}</div>` : ""));
+}
+
+function updateWork() {
+  const item = getNode(current(),ui.workspaceNode), run = activeRun();
+  if (!item || !run || !workState(run.status[item.id])) return;
+  const job = run.jobs[item.id];
+  modal("更新作业进度",
+    select("节点状态","status",run.status[item.id] === "external" ? "external" : "running",[["running","正在处理"],["external","等待外部作业"]]) +
+    field("外部作业编号","reference",job?.reference || "","text",'placeholder="例如：SIM-2026-042"') +
+    field("过程记录","note",job?.note || "","textarea",'placeholder="填写核对、提交或阻塞情况"'),
+    ({status,reference,note}) => {
+      if (status === "external" && !reference.trim()) {
+        notify("请填写外部作业编号");
+        return false;
+      }
+      run.jobs[item.id] = {reference,note,time:stamp()};
+      run.status[item.id] = status;
+      recordRunEvent(run,item,statuses[status][0] + (reference ? " · " + reference : ""),note);
+      log(item.owner + " 更新进度 " + item.name + (reference ? " · " + reference : ""));
+      renderPage();
+      notify("已登记作业进度");
+    },"保存进度");
+}
+
+function deliver() {
+  const p = current(), item = getNode(p,ui.workspaceNode), run = activeRun(p);
+  if (!item || !run || !workState(run.status[item.id])) return;
+  const spec = run.nodes?.find(candidate => candidate.id === item.id) || item;
+  const job = run.jobs[item.id];
+  const review = feedbackTargets(run.feedback,item.id).length > 0;
+  modal(review ? "通过评审" : "提交节点成果",`<p class="callout">${esc(spec.output || "填写可供下游使用的交付内容。")}</p>` +
+    field(review ? "评审结论" : "交付说明","notes","","textarea",'required placeholder="填写结果、失败项或验收结论"') +
+    field("结果链接或文件位置","location","","text",'placeholder="填写外部链接或共享目录位置"'),
+    ({notes,location}) => {
+      if (!notes.trim()) return false;
+      const body = [
+        job?.reference ? "外部作业：" + job.reference : "",
+        job?.note ? "过程记录：" + job.note : "",
+        notes.trim(),
+        location.trim() ? "结果位置：" + location.trim() : ""
+      ].filter(Boolean).join("\n\n");
+      publishOutput(p,run,item,review ? "评审结论：通过\n\n" + body : body);
+      run.status[item.id] = "done";
+      recordRunEvent(run,item,review ? "评审通过" : "成果已发布",review ? notes.trim() : "");
+      log(item.owner + (review ? " 通过 " : " 已提交 ") + item.name);
+      advance(p,run);
+      ui.workspaceFile = "shared:" + run.outputs[item.id];
+      renderPage();
+      notify(review ? "评审已通过，结论已发布" : "成果已发布到项目共享目录");
+    },review ? "确认通过" : "发布成果");
+}
+
+function returnWork() {
+  const p = current(), item = getNode(p,ui.workspaceNode), run = activeRun(p);
+  if (!item || !run || !workState(run.status[item.id])) return;
+  const targets = feedbackTargets(run.feedback,item.id).map(id => run.nodes.find(candidate => candidate.id === id)).filter(Boolean);
+  if (!targets.length) return;
+  modal("退回返工",select("退回节点","target",targets[0].id,targets.map(target => [target.id,target.name])) +
+    field("退回原因与本轮要求","reason","","textarea",'required placeholder="例如：补算 DLC-1.3 工况，并说明载荷峰值变化。"') +
+    `<p class="callout">发起第 ${run.round + 1} 轮。退回节点及其依赖成果的下游节点重新执行，独立分支沿用已有成果。</p>`,
+    ({target,reason}) => {
+      if (!reason.trim()) return false;
+      const entry = targets.find(candidate => candidate.id === target);
+      if (!entry || !workState(run.status[item.id])) return false;
+      const affected = run.nodes.filter(candidate => hasPath(run.edges,target,candidate.id)).map(candidate => candidate.id);
+      if (!affected.every(id => byId(id,p))) {
+        notify("返工涉及已移除的节点，当前画布无法打开这些任务");
+        return false;
+      }
+      const previousFiles = affected.map(id => run.outputs[id]).filter(Boolean);
+      recordRunEvent(run,item,"评审退回至 " + entry.name,reason.trim());
+      const round = ++run.round;
+      const file = `返工单-${run.id}-R${round}.md`;
+      p.files ||= {};
+      p.files[file] = `# 第 ${round} 轮返工单\n\n评审节点：${item.name}\n退回节点：${entry.name}\n评审人：${item.owner}\n\n## 退回原因与本轮要求\n${reason.trim()}` +
+        (previousFiles.length ? "\n\n## 上一轮涉及的成果\n" + previousFiles.map(name => "- " + name).join("\n") : "");
+      run.returns.push({round,affected,file,reason:reason.trim(),fromName:item.name,toName:entry.name});
+      for (const id of affected) {
+        run.nodeRounds[id] = round;
+        run.status[id] = "blocked";
+        delete run.outputs[id];
+        delete run.jobs[id];
+      }
+      log(`${item.owner} 退回 ${entry.name} · 第 ${round} 轮 · ${reason.trim()}`);
+      advance(p,run);
+      ui.node = target;
+      ui.tab = "flow";
+      ui.inspector = "settings";
+      setWorkspace(byId(target,p));
+      changePage("project");
+      notify(`已退回「${entry.name}」，进入第 ${round} 轮`);
+    },"确认退回",true);
+}
+
+function retryNode() {
+  const p = current(), item = getNode(p,ui.workspaceNode), run = activeRun(p);
+  if (!item || run?.status[item.id] !== "failed") return;
+  run.status[item.id] = "blocked";
+  recordRunEvent(run,item,"开始重试");
+  advance(p,run);
+  renderPage();
+  notify("节点已重试");
+  window.setTimeout(() => {
+    if (ui.page === "workspace" && ui.workspaceNode === item.id && ui.project === p.id && !$("#dialog").open) renderPage();
+  },1250);
+}
+
+function showRole(id,generated) {
+  const original = db.cards.find(entry => entry.id === id);
+  const card = generated || original || {sandbox:"节点目录可写",harness:"Codex",model:"GPT-5.4"};
+  const inputs = [
+    field("角色名称","name",card.name,"text","required"),
+    field("工作目标","goal",card.goal,"text","required"),
+    field("作业过程","proc",card.proc,"textarea"),
+    field("输入","projectInput",card.projectInput),
+    field("输出","output",card.output),
+    select("Harness","harness",card.harness ?? "",["",...db.harnesses.map(entry => entry.name)]),
+    select("模型","model",card.model ?? "",["",...db.models.map(entry => entry.model)]),
+    field("Prompt","prompt",card.prompt,"textarea"),
+    select("沙箱权限","sandbox",card.sandbox,["节点目录可写","仅允许读取"]),
+    field("Skills","skills",card.skills),
+    field("Plugins","plugins",card.plugins)
+  ].join("");
+  modal(original ? "编辑角色卡" : generated ? "检查生成的角色卡" : "添加角色卡",
+    (generated ? '<p class="callout">根据输入填充的示例草稿。检查职责、交付物与权限后发布。</p>' : "") + inputs +
+    (original ? button("归档角色卡","archive-role","archive","danger",`data-id="${esc(original.id)}"`) : ""),
+    data => {
+      if (!data.name.trim() || !data.goal.trim()) return false;
+      if (original) Object.assign(original,data);
+      else db.cards.push({id:uid(),...data});
+      log("发布角色卡 " + data.name,"管理审计");
+      renderPage();
+      notify("角色卡已发布");
+    },"发布角色卡");
+}
+
+function generateRole() {
+  modal("生成角色卡",field("角色名称","name","","text",'required placeholder="例如：载荷分析工程师"') +
+    field("工作目标或职责","goal","","textarea",'required placeholder="例如：汇总各工况载荷，记录异常并提交评审"'),
+    ({name,goal}) => {
+      if (!name.trim() || !goal.trim()) return false;
+      $("#dialog").close();
+      window.setTimeout(() => showRole(null,{
+        name,goal,proc:"核对输入版本，按项目约定执行任务并记录异常。",projectInput:"任务说明、项目规范、上游交付",
+        output:"任务成果、执行记录、异常说明",harness:"Codex",model:"GPT-5.4",
+        prompt:"你担任" + name + "。目标：" + goal + "。校对输入并报告交付结果。",sandbox:"节点目录可写",
+        skills:"成果整理",plugins:"项目文件"
+      }),0);
+    },"生成示例草稿");
+}
+
+function editIntegration(type,id) {
+  const list = type === "harness" ? db.harnesses : db.models;
+  const record = list.find(entry => entry.id === id);
+  const entry = record || {};
+  const configs = type === "harness"
+    ? field("协议","protocol",entry.protocol || "ACP") + field("运行入口","endpoint",entry.endpoint) + field("可用能力","capabilities",entry.capabilities)
+    : field("默认模型","model",entry.model,"text","required") + field("服务地址","endpoint",entry.endpoint) +
+      select("默认 Harness","harness",entry.harness || db.harnesses[0]?.name,db.harnesses.map(h => h.name)) +
+      field("凭据引用","credential",entry.credential || "","text",'placeholder="填写引用名称，例如 openai-dev"');
+  modal(type === "harness" ? "Harness 配置" : "模型配置",
+    field(type === "harness" ? "显示名称" : "供应商","name",entry.name,"text","required") + configs,
+    data => {
+      if (!data.name.trim()) return false;
+      if (record) Object.assign(record,data);
+      else list.push({id:uid(),...data,available:true});
+      log("保存接入配置 " + data.name,"管理审计");
+      renderPage();
+      notify("已保存原型中的接入配置");
+    },"保存配置");
+}
+
+function showSearch() {
+  modal("搜索项目与节点",field("搜索关键词","query","","search",'placeholder="搜索风电、仿真或角色"') + '<div id="search-results"></div>');
+  const input = $("#dialog input");
+  const search = () => {
+    const keyword = input.value.trim().toLowerCase();
+    const items = db.projects.flatMap(project => [
+      {name:project.name, icon:"folder", action:"switch-project", id:project.id, project:project.id},
+      ...project.nodes.map(item => ({name:item.name,icon:typeIcon(item),action:"open-node-result",id:item.id,project:project.id}))
+    ]).filter(item => item.name.toLowerCase().includes(keyword));
+    $("#search-results").innerHTML = items.map(item =>
+      `<button class="search-result" type="button" data-action="${item.action}" data-id="${esc(item.id)}" data-project="${esc(item.project)}">${icons(item.icon)}${esc(item.name)}</button>`
+    ).join("") || '<p class="empty">没有匹配的项目或节点</p>';
+  };
+  input.addEventListener("input",search);
+  search();
+  input.focus();
+}
+
+function saveFile() {
+  const item = getNode(current(),ui.workspaceNode), file = fileAt(item);
+  const editor = $("#editor");
+  if (!editor || editor.readOnly || !file.name) return;
+  const files = file.group === "node" ? item.files : db.personal;
+  files[file.name] = editor.value;
+  notify("文件已保存在当前原型会话");
+}
+
+function addFile() {
+  const item = getNode(current(),ui.workspaceNode);
+  const group = item ? "node" : "personal";
+  modal("新建文本文件",field("文件名","name","","text",'required placeholder="例如：过程记录.md"'),
+    ({name}) => {
+      const filename = name.trim();
+      if (!filename || /[\\/:*?"<>|]/.test(filename) || filename === "__proto__") {
+        notify("请输入有效的文本文件名");
+        return false;
+      }
+      const files = item ? item.files : db.personal;
+      if (Object.hasOwn(files,filename)) {
+        notify("该目录已有同名文件");
+        return false;
+      }
+      Object.defineProperty(files,filename,{value:"",writable:true,enumerable:true,configurable:true});
+      ui.workspaceFile = group + ":" + filename;
+      renderPage();
+      notify("已新建文件");
+    },"创建文件");
+}
+
+const actions = {
+  navigate: ({id}) => changePage(id),
+  "switch-project": ({id}) => { if ($("#dialog").open) $("#dialog").close(); switchProject(id); },
+  "open-node-result": ({id,project}) => { $("#dialog").close(); switchProject(project); selectNode(id); },
+  "new-project": showNewProject,
+  "project-tab": ({id}) => { ui.tab = id; renderPage(); },
+  "dashboard-tab": ({id}) => { ui.dash = id; renderPage(); },
+  "system-tab": ({id}) => { ui.sys = id; renderPage(); },
+  "switch-view": () => { ui.dash = ui.dash === "admin" ? "employee" : "admin"; changePage("dashboard"); },
+  "inspector-tab": ({id}) => { ui.inspector = id; renderPage(); },
+  "close-inspector": () => { ui.node = null; renderPage(); },
+  "save-node": saveNode,
+  "delete-node": showRemoveNode,
+  "add-node": showNewNode,
+  "select-node": ({id}) => selectNode(id),
+  "graph-tool": ({id}) => { ui.tool = id; ui.source = null; ui.selectedEdge = null; renderPage(); },
+  unlink: ({id}) => removeConnection("normal",id,ui.node),
+  "unlink-feedback": ({id}) => removeConnection("feedback",ui.node,id),
+  "select-edge": ({kind,from,to}) => {
+    if (ui.tool !== "select") return;
+    ui.selectedEdge = {kind,from,to};
+    renderPage();
+    $("button[data-action='delete-edge']")?.focus({preventScroll:true});
+  },
+  "delete-edge": () => { if (ui.selectedEdge) removeConnection(ui.selectedEdge.kind,ui.selectedEdge.from,ui.selectedEdge.to); },
+  "cancel-edge": () => { ui.selectedEdge = null; renderPage(); },
+  fit: () => { resetView(); fitGraph(); },
+  "zoom-in": () => { ui.factor = Math.min(2.5,ui.factor * 1.15); fitGraph(); },
+  "zoom-out": () => { ui.factor = Math.max(.38,ui.factor / 1.15); fitGraph(); },
+  "save-draft": saveDraft,
+  run: showRun,
+  "run-details": ({id}) => showRunDetails(id),
+  "open-workspace": () => { setWorkspace(getNode()); changePage("workspace"); },
+  "return-flow": () => { ui.node = ui.workspaceNode; ui.tab = "flow"; changePage("project"); },
+  task: ({project,id}) => { switchProject(project,"workspace"); setWorkspace(getNode(current(),id)); renderPage(); },
+  "save-file": saveFile,
+  "new-file": addFile,
+  file: ({id}) => { ui.workspaceFile = id; renderPage(); },
+  "update-work": updateWork,
+  deliver,
+  "return-work": returnWork,
+  "inspect-output": ({id}) => {
+    const body = current().files?.[id];
+    if (body === undefined) return;
+    modal(id,`<pre style="font:12px/1.65 Consolas,Microsoft YaHei UI,monospace;white-space:pre-wrap;overflow-wrap:anywhere">${esc(body)}</pre>`);
+  },
+  retry: retryNode,
+  "new-memory": () => {
+    const p = current();
+    const privateNodes = p.nodes.filter(item => item.type === "agent");
+    modal("发布记忆",field("标题","title","","text","required") + field("内容","body","","textarea","required") +
+      select("可见范围","scope","shared",[["shared","项目共享"],...privateNodes.map(item => [item.id,item.name + " · 节点私有"])]),
+      ({title,body,scope}) => {
+        if (!title.trim() || !body.trim()) return false;
+        if (scope === "shared") p.memories.push({title,body,source:"周宁 · " + stamp(),scope:"项目共享"});
+        else byId(scope).memory = title + "\n" + body;
+        renderPage();
+        notify("记忆已发布");
+      },"发布");
+  },
+  "role-editor": ({id}) => showRole(id),
+  "generate-role": generateRole,
+  "archive-role": ({id}) => {
+    const entry = db.cards.find(card => card.id === id);
+    if (!entry) return;
+    modal("归档角色卡",`<p class="callout">${esc(entry.name)}将从预设列表移除。历史运行保留创建时的角色配置。</p>`, () => {
+      db.cards = db.cards.filter(card => card.id !== id);
+      log("归档角色卡 " + entry.name,"管理审计");
+      renderPage();
+      notify("角色卡已归档");
+    },"归档",true);
+  },
+  "harness-editor": ({id}) => editIntegration("harness",id),
+  "model-editor": ({id}) => editIntegration("model",id),
+  "test-harness": ({id}) => notify(db.harnesses.find(entry => entry.id === id)?.name + " · 模拟连接成功"),
+  "test-model": ({id}) => notify(db.models.find(entry => entry.id === id)?.model + " · 模拟连接成功"),
+  "approve-archive": ({id}) => {
+    const entry = db.archive.find(record => record.id === id);
+    if (!entry) return;
+    modal("批准目录清理",`<p class="callout">清理原型会话中的归档工作目录 <code>${esc(entry.name)}</code>。</p>`, () => {
+      entry.status = "deleted";
+      entry.node = null;
+      log("批准清理目录 " + entry.name,"管理审计",entry.project);
+      renderPage();
+      notify("目录清理已批准");
+    },"批准清理",true);
+  },
+  "keep-archive": ({id}) => {
+    const entry = db.archive.find(record => record.id === id);
+    if (!entry) return;
+    entry.status = "keep";
+    log("保留归档目录 " + entry.name,"管理审计",entry.project);
+    renderPage();
+    notify("已保留目录归档");
+  },
+  search: showSearch,
+  notifications: () => modal("最近通知",db.events.slice(0,7).map(event =>
+    `<p class="callout" style="margin-bottom:7px">${esc(event.time)} · ${esc(event.text)}</p>`).join("")),
+  "close-dialog": () => $("#dialog").close()
+};
+
+let drag = null;
+let suppressClickUntil = 0;
+document.addEventListener("click", event => {
+  if (performance.now() < suppressClickUntil && event.target.closest("#graph")) return;
+  const control = event.target.closest("[data-action]");
+  if (control) actions[control.dataset.action]?.(control.dataset);
+});
+
+document.addEventListener("keydown",event => {
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
+    event.preventDefault();
+    showSearch();
+  }
+  if (event.target.matches?.(".edge-hit") && ["Enter"," "].includes(event.key)) {
+    event.preventDefault();
+    actions["select-edge"](event.target.dataset);
+  }
+  if (ui.page === "project" && ui.tab === "flow" && ui.selectedEdge && !$("#dialog").open &&
+      !event.target.matches?.("input,textarea,select,[contenteditable]")) {
+    if (event.key === "Delete") {
+      event.preventDefault();
+      actions["delete-edge"]();
+    } else if (event.key === "Escape") {
+      actions["cancel-edge"]();
+    }
+  }
+});
+
+document.addEventListener("change",event => {
+  if (event.target.name === "employee-view") {
+    ui.employee = event.target.value;
+    renderPage();
+    return;
+  }
+  if (event.target.name !== "preset") return;
+  const item = getNode(), card = db.cards.find(entry => entry.id === event.target.value);
+  if (!item || !card) return;
+  applyPreset(item,card);
+  current().dirty = true;
+  renderPage();
+  notify("已加载「" + card.name + "」预设，可继续调整");
+});
+
+document.addEventListener("submit",event => {
+  if (event.target.id !== "chat-form") return;
+  event.preventDefault();
+  const message = String(new FormData(event.target).get("message") || "").trim();
+  if (!message) return;
+  const item = getNode(current(),ui.workspaceNode);
+  const run = activeRun();
+  const id = chatKey(current(),run,item);
+  const rework = item ? reworkForNode(run,item.id) : null;
+  const answer = !item ? "选择一个节点后可以查看当前任务上下文。" :
+    /返工|退回|补算/.test(message) && rework ? "本轮返工要求：" + rework.reason :
+    /^(.*)(输入|来源|版本)/.test(message) ? "当前节点输入：" + (item.projectInput || "尚未配置输入。") :
+    /外部|进度|作业/.test(message) ? "执行过程：" + (item.proc || "可使用「更新进度」登记作业编号和情况。") :
+    "当前节点的交付要求：" + (item.output || "尚未定义输出，可在节点配置中补充。");
+  ui.chat[id] ||= [];
+  ui.chat[id].push({text:message,mine:true},{text:answer});
+  renderPage();
+  $("#chat-form textarea").focus();
+});
+
+document.addEventListener("pointerdown",event => {
+  const graph = event.target.closest("#graph");
+  if (!graph || event.target.closest(".graph-tools,.zoom-tools,.edge-controls") || event.button !== 0 || ["connect","feedback"].includes(ui.tool)) return;
+  const element = event.target.closest(".node");
+  const item = element ? byId(element.dataset.id) : null;
+  if (ui.tool === "select" && !item) return;
+  drag = {target:event.target,element,item,graph,startX:event.clientX,startY:event.clientY,
+    panX:ui.panX,panY:ui.panY,moved:false,pointer:event.pointerId,x:item?.x,y:item?.y,tool:ui.tool};
+});
+
+document.addEventListener("pointermove",event => {
+  if (!drag || drag.pointer !== event.pointerId) return;
+  const dx = event.clientX - drag.startX, dy = event.clientY - drag.startY;
+  if (!drag.moved && Math.abs(dx) + Math.abs(dy) < 6) return;
+  if (!drag.moved) {
+    drag.moved = true;
+    drag.graph.setPointerCapture(event.pointerId);
+  }
+  event.preventDefault();
+  if (drag.tool === "pan") {
+    ui.panX = drag.panX + dx;
+    ui.panY = drag.panY + dy;
+    fitGraph();
+    return;
+  }
+  drag.item.x = Math.max(12, Math.round(drag.x + dx / ui.scale));
+  drag.item.y = Math.max(8, Math.round(drag.y + dy / ui.scale));
+  drag.element.style.left = drag.item.x + "px";
+  drag.element.style.top = drag.item.y + "px";
+  $("#edge-paths").innerHTML = renderEdges(current());
+},{passive:false});
+
+function finishDrag() {
+  if (drag?.moved) {
+    suppressClickUntil = performance.now() + 130;
+    if (drag.tool === "select") {
+      current().dirty = true;
+      ui.node = drag.item.id;
+      ui.selectedEdge = null;
+      renderPage();
+    }
+  }
+  drag = null;
+}
+
+document.addEventListener("pointerup",finishDrag);
+document.addEventListener("pointercancel",finishDrag);
+window.addEventListener("resize",fitGraph);
+renderPage();
+</script>
+</body>
+</html>
