@@ -94,6 +94,19 @@ export const api = {
 
   files: (projectId: string, nodeId: string) =>
     request<{ files: FileEntry[] }>(`/projects/${projectId}/nodes/${nodeId}/files`),
+  openWorkspace: (projectId: string, nodeId: string) =>
+    request<{ url: string; container: string }>(
+      `/projects/${projectId}/nodes/${nodeId}/workspace/open`,
+      { method: 'POST' },
+    ),
+  closeWorkspace: (projectId: string, nodeId: string) =>
+    request<{ ok: true }>(`/projects/${projectId}/nodes/${nodeId}/workspace`, {
+      method: 'DELETE',
+    }),
+  pingWorkspace: (projectId: string, nodeId: string) =>
+    request<{ ok: true }>(`/projects/${projectId}/nodes/${nodeId}/workspace/ping`, {
+      method: 'POST',
+    }),
   readFile: (projectId: string, nodeId: string, filePath: string) =>
     request<{ path: string; content: string }>(
       `/projects/${projectId}/nodes/${nodeId}/file?path=${encodeURIComponent(filePath)}`,

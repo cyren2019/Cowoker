@@ -2,7 +2,7 @@
 
 面向工控研发团队的本地部署协作平台。项目是一条版本化流水线，节点是工作项；人工节点与智能体节点通过节点私有目录中的交付物交接。
 
-当前仓库处于 **M1（骨架与最小闭环）**：登录/会话、项目与成员、流水线画布、角色卡版本、带事件溯源的运行状态机、真实 pi（`1.9.0`）ACP harness 与标签化容器运行时、宽限取消与并发排队、项目级模型凭据、节点工作区文件、会话 transcript 与用量、审计与 Docker Compose 已打通。code-server 工作区、暂停/恢复与退回裁决 UI、完整权限矩阵仍在后续迭代（见文末）。
+当前仓库处于 **M1（骨架与最小闭环）**：登录/会话、项目与成员、流水线画布、角色卡版本、带事件溯源的运行状态机、真实 pi（`1.9.0`）ACP harness 与标签化容器运行时、宽限取消与并发排队、项目级模型凭据、节点工作区文件与 code-server 工作区、会话 transcript 与用量、审计与 Docker Compose 已打通。共享目录冲突检测、暂停/恢复与退回裁决 UI、完整权限矩阵仍在后续迭代（见文末）。
 
 - 设计文档：[v1 规格](docs/product/v1-spec.md) · [实施计划](docs/product/v1-implementation-plan.md) · [术语表](GLOSSARY.md)
 - 关键决策：[ADR](docs/adr/)
@@ -63,6 +63,24 @@ DATA_HOST_DIR=/var/lib/docker/volumes/infra_cowoker-data/_data
 
 - `GET /api/runs/:id/usage`、`GET /api/runs/:id/nodes/:nodeId/usage`
 - `GET /api/runs/:id/nodes/:nodeId/transcript`
+
+## 节点工作区（code-server）
+
+人工节点的承担者点“开始处理”（节点 `running`）后，可以在工作区页打开该节点的 code-server IDE，编辑**节点私有目录**并在同一个页面提交。每个节点一个 `codercom/code-server:4.149.1` 容器：
+
+- 打开时按需启动，API 等到 code-server 接受 HTTP 后才返回，页面经 `/workspace/{projectId}/{nodeId}/` 同源反代。路径带 `projectId`，因为节点 id 只在项目内唯一。
+- 反代由 web 容器的 nginx 完成；`auth_request` 调 `/api/workspace-auth`，校验会话、承担者身份与节点 `running`，WebSocket 可用；直接刷新时由首个 `auth_request` 重新启动容器。
+- 容器不发布端口；只把节点私有目录挂成读写、祖先节点目录挂成只读（`.cowoker/` 被空目录遮蔽），`.rounds/` 只读，项目共享目录读写。
+- 闲置 10 分钟回收（IDE 页打开期间每 5 分钟发一次心跳）；全局同时运行上限 8（`WORKSPACE_LIMIT`），超限的打开请求返回 409；提交成功后立即停止容器。
+- 项目负责人/系统管理员不打开 IDE，通过文件 API `GET /api/projects/:projectId/nodes/:nodeId/files` 只读查看；成员可读自己节点的祖先节点；写只允许承担者；未派工成员返回 403。
+
+首次使用前拉取镜像（API 不会自动拉取）：
+
+```bash
+docker pull codercom/code-server:4.149.1
+```
+
+工作区容器加入与 web/nginx 相同的 Docker 网络（compose 固定为 `cowoker`，可用 `WORKSPACE_DOCKER_NETWORK` 覆盖）；从旧版本升级时 `docker compose up -d` 会创建该网络并重建 api/web 容器。Vite 开发入口（`npm run dev:web`）不反代 `/workspace`，打开 IDE 请用 compose 的 web 入口（`http://localhost:8080`）。
 
 ## 本地开发
 
@@ -143,11 +161,12 @@ scripts         端到端冒烟脚本
 - 真实 pi `1.9.0` ACP harness：session brief（节点/角色卡/运行轮次/上游产物/输出声明/沙箱策略）、包装器与空挂载遮蔽项目 `.pi` 与上下文文件、可读的缺凭据/预检/harness 错误
 - 会话 transcript 按会话落盘并聚合工具更新；审计只写一条会话摘要；用量按运行/节点查询（token，可用时含 USD 成本）
 - 人工节点派工校验与承担者提交、节点工作区文件 API、智能体目录只读
+- 每节点 code-server 4.149.1：承担者打开即启动、`/workspace/{projectId}/{nodeId}/` 同源 nginx 反代（`auth_request` + WebSocket）、节点目录 rw/祖先 ro、闲置 10 分钟回收、全局上限 8、提交即停；负责人/管理员只读文件 API
 - 运行/系统事件审计、容器化部署与健康检查
 
 待续（按实施计划）：
 
-- 每节点 code-server 与同源反代、共享目录冲突检测（#5、#6）
+- 共享目录冲突检测（#6）
 - 角色授予、代理角色、完整节点级权限矩阵（M3）
 - 人工/智能体节点的输出 glob 检查（artifactSpecs，#7）
 - 暂停/恢复/取消/退回裁决的 UI、看板、记忆、工具插件

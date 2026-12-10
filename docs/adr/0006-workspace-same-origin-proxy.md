@@ -13,3 +13,10 @@ code-server 的会话 cookie 是 `SameSite=Lax`，跨源 iframe 不会携带，�
 - nginx 必须用变量加 Docker DNS resolver 反代，不能写死 upstream；WebSocket 需要 upgrade 头与长超时。
 - 打开工作区的第一个请求由 API 启动容器，可能等待 2–3 秒。
 - 负责人/管理员只能读文件，看不到完整 IDE 工作区，这是 M1 的取舍。
+
+## 实现补充（M1，#5）
+
+- 节点 id 只在项目内唯一，实际路径是 `/workspace/{projectId}/{nodeId}/`；`auth_request` 的原始 URI 也作为兜底被 API 解析。
+- 工作区容器固定使用 `codercom/code-server:4.149.1`，以 `--auth none` 运行且不发布端口，加入与 web/nginx 相同的 Docker 网络；nginx 按 API 返回的容器名经 Docker DNS 反代。
+- API 的 `POST /api/projects/{projectId}/nodes/{nodeId}/workspace/open` 校验承担者与节点 `running` 后启动容器；闲置 10 分钟、节点不再 running、提交成功或运行取消都会停止并移除容器；全局并发上限 8。
+- nginx 的 `auth_request` 命中 `GET /api/workspace-auth`（`X-Workspace-Project` / `X-Workspace-Node`，缺省时解析 `X-Original-URI`），成功后由响应头 `X-Cowoker-Workspace` 指向容器。

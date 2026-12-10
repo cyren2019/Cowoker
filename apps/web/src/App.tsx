@@ -745,9 +745,21 @@ function WorkspacePage({
   const [selectedFile, setSelectedFile] = useState('');
   const [content, setContent] = useState('');
   const [fileReady, setFileReady] = useState(false);
+  const [ideUrl, setIdeUrl] = useState('');
+  const [opening, setOpening] = useState(false);
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
   const readToken = useRef(0);
+
+  // The IDE connection is a WebSocket; HTTP auth requests stop after the
+  // initial load. Ping while the tab is open so the idle reaper leaves it alone.
+  useEffect(() => {
+    if (!ideUrl) return;
+    const timer = setInterval(() => {
+      api.pingWorkspace(projectId, nodeId).catch(() => {});
+    }, 5 * 60 * 1000);
+    return () => clearInterval(timer);
+  }, [ideUrl, projectId, nodeId]);
 
   const loadFiles = (): void => {
     api
@@ -829,12 +841,35 @@ function WorkspacePage({
     }
   };
 
+  const openIde = async (): Promise<void> => {
+    setOpening(true);
+    setError('');
+    try {
+      const workspace = await api.openWorkspace(projectId, nodeId);
+      setIdeUrl(workspace.url);
+    } catch (caught: any) {
+      setError(caught.message);
+    } finally {
+      setOpening(false);
+    }
+  };
+
+  const closeIde = async (): Promise<void> => {
+    setIdeUrl('');
+    try {
+      await api.closeWorkspace(projectId, nodeId);
+    } catch {
+      // Closing is best effort; the reaper also stops idle workspaces.
+    }
+  };
+
   const submit = async (): Promise<void> => {
     if (!run) return;
     const note = window.prompt('提交说明', '');
     if (note === null) return;
     try {
       await api.submitNode(run.id, nodeId, note);
+      setIdeUrl('');
       go(`#/projects/${projectId}`);
     } catch (caught: any) {
       setError(caught.message);
@@ -896,9 +931,19 @@ function WorkspacePage({
                 <button className="primary" onClick={start}>开始处理</button>
               )}
               {canAct && nodeState?.status === 'running' && (
-                <button className="primary" onClick={submit}>提交</button>
+                <>
+                  {!ideUrl && (
+                    <button className="primary" onClick={openIde} disabled={opening}>
+                      {opening ? '启动中…' : '打开工作区'}
+                    </button>
+                  )}
+                  <button className="primary" onClick={submit}>提交</button>
+                </>
               )}
-              {!canAct && <p className="hint">只有该节点的承担者可以开始或提交。</p>}
+              {!canAct && <p className="hint">只有该节点的承担者可以开始、打开工作区或提交。</p>}
+              {!isAssignee && isHumanNode && (
+                <p className="hint">负责人/管理员可通过文件列表只读查看节点目录。</p>
+              )}
             </>
           ) : (
             <>
@@ -908,6 +953,15 @@ function WorkspacePage({
           )}
         </aside>
       </div>
+      {ideUrl && (
+        <div className="card ide">
+          <div className="section-head">
+            <strong>code-server 工作区</strong>
+            <button className="ghost" onClick={closeIde}>关闭工作区</button>
+          </div>
+          <iframe className="workspace-ide" src={ideUrl} title="节点工作区" />
+        </div>
+      )}
     </section>
   );
 }

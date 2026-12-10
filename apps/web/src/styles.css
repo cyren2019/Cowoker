@@ -155,6 +155,15 @@ label.checkbox input { width: auto; }
 .file:hover { background: #f1f5f9; }
 .file.active { background: #eff6ff; color: #1d4ed8; }
 .editor { min-height: 640px; display: flex; flex-direction: column; }
+.ide { margin-top: 12px; }
+.workspace-ide {
+  width: 100%;
+  height: 70vh;
+  min-height: 480px;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  background: #ffffff;
+}
 .editor textarea {
   flex: 1;
   min-height: 560px;

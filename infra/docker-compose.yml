@@ -9,6 +9,8 @@ services:
       - "127.0.0.1:5433:5432"
     volumes:
       - cowoker-pg:/var/lib/postgresql/data
+    networks:
+      - cowoker
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U cowoker -d cowoker"]
       interval: 2s
@@ -37,12 +39,22 @@ services:
       # container 运行时必须指向数据卷在 Docker 宿主机上的真实路径；fake 模式留空即可。
       DATA_HOST_DIR: ${DATA_HOST_DIR:-}
       FAKE_HARNESS_DELAY_MS: ${FAKE_HARNESS_DELAY_MS:-800}
+      # 节点工作区（code-server）：按节点启动，闲置回收，全局上限保护。
+      WORKSPACE_IMAGE: ${WORKSPACE_IMAGE:-codercom/code-server:4.149.1}
+      WORKSPACE_LIMIT: ${WORKSPACE_LIMIT:-8}
+      WORKSPACE_IDLE_TIMEOUT_MS: ${WORKSPACE_IDLE_TIMEOUT_MS:-600000}
+      WORKSPACE_START_TIMEOUT_MS: ${WORKSPACE_START_TIMEOUT_MS:-15000}
+      WORKSPACE_REAP_INTERVAL_MS: ${WORKSPACE_REAP_INTERVAL_MS:-30000}
+      # 工作区容器加入与 web/nginx 相同的网络，nginx 按容器名经 Docker DNS 反代。
+      WORKSPACE_DOCKER_NETWORK: ${WORKSPACE_DOCKER_NETWORK:-cowoker}
       DATA_DIR: /data
       PORT: 3001
     volumes:
       - cowoker-data:/data
       # ContainerRunner 通过 Docker socket 管理 harness / 工作区容器。
       - /var/run/docker.sock:/var/run/docker.sock
+    networks:
+      - cowoker
     depends_on:
       postgres:
         condition: service_healthy
@@ -69,6 +81,8 @@ services:
         condition: service_healthy
     ports:
       - "8080:80"
+    networks:
+      - cowoker
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1/ >/dev/null || exit 1"]
       interval: 10s
@@ -79,3 +93,8 @@ services:
 volumes:
   cowoker-pg:
   cowoker-data:
+
+networks:
+  cowoker:
+    # 固定网络名，API 创建的工作区容器按此加入；nginx 因此能按容器名解析。
+    name: cowoker

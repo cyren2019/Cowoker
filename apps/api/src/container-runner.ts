@@ -23,10 +23,16 @@ export interface ContainerMount {
 export interface ContainerSpec {
   image: string;
   name?: string;
+  /** Overrides the image CMD; the image ENTRYPOINT is kept. */
+  command?: string[];
   env?: Record<string, string>;
   labels?: Record<string, string>;
   mounts?: ContainerMount[];
   workingDir?: string;
+  /** Docker network to join, so nginx can resolve the container by name. */
+  networkMode?: string;
+  /** Container user, e.g. `0` to write bind mounts created by the API. */
+  user?: string;
 }
 
 export interface ContainerHandle {
@@ -157,6 +163,8 @@ export class DockerContainerRunner implements ContainerRunner {
     const query = spec.name ? `?name=${encodeURIComponent(spec.name)}` : '';
     const body = {
       Image: spec.image,
+      ...(spec.command ? { Cmd: spec.command } : {}),
+      ...(spec.user ? { User: spec.user } : {}),
       Env: Object.entries(spec.env ?? {}).map(([key, value]) => `${key}=${value}`),
       Labels: spec.labels ?? {},
       ...(spec.workingDir ? { WorkingDir: spec.workingDir } : {}),
@@ -167,6 +175,7 @@ export class DockerContainerRunner implements ContainerRunner {
         Binds: (spec.mounts ?? []).map(
           (mount) => `${mount.source}:${mount.target}:${mount.readOnly ? 'ro' : 'rw'}`,
         ),
+        ...(spec.networkMode ? { NetworkMode: spec.networkMode } : {}),
       },
     };
 
@@ -179,7 +188,7 @@ export class DockerContainerRunner implements ContainerRunner {
 
     if (created.status === 404) {
       throw new ContainerRunnerError(
-        `镜像不存在：${spec.image}。请先构建或拉取 harness 镜像。`,
+        `镜像不存在：${spec.image}。请先构建或拉取该镜像。`,
       );
     }
     if (created.status === 409) {

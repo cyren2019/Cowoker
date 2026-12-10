@@ -56,8 +56,9 @@ import {
   type Graph,
   type GraphNode,
 } from './projects';
-import { AGENT_RUNTIME, CONTAINER_RUNNER } from './runtime.tokens';
+import { AGENT_RUNTIME, CONTAINER_RUNNER, WORKSPACE_CONTAINERS } from './runtime.tokens';
 import { RuntimeModule } from './runtime.module';
+import type { WorkspaceContainers, WorkspaceStopReason } from './workspace-runtime';
 
 interface RunRecord {
   id: string;
@@ -86,6 +87,9 @@ export class RunService {
     private readonly projects: ProjectService,
     private readonly audit: AuditService,
     @Optional() @Inject(AGENT_RUNTIME) private readonly runtime?: AgentRuntime,
+    @Optional()
+    @Inject(WORKSPACE_CONTAINERS)
+    private readonly workspaces?: WorkspaceContainers,
   ) {}
 
   async load(runId: string): Promise<RunRecord> {
@@ -386,6 +390,7 @@ export class RunService {
     });
     if (payload.type === 'run.cancel') {
       await this.cancelRuntime({ runId });
+      await this.stopProjectWorkspaces(run.project_id, 'run-cancelled');
     }
     return { state };
   }
@@ -435,6 +440,44 @@ export class RunService {
         selector.runId,
         { nodeId: selector.nodeId ?? null, error: errorMessage(error) },
         'run cancel',
+      );
+    }
+  }
+
+  /** A failed stop must not undo a successful submit. */
+  private async stopWorkspace(
+    projectId: string,
+    nodeId: string,
+    reason: WorkspaceStopReason,
+  ): Promise<void> {
+    if (!this.workspaces) return;
+    try {
+      await this.workspaces.stop(projectId, nodeId, reason);
+    } catch (error) {
+      await recordAuditSafely(
+        this.audit,
+        'workspace.stopFailed',
+        `${projectId}/${nodeId}`,
+        { reason, error: errorMessage(error) },
+        'workspace',
+      );
+    }
+  }
+
+  private async stopProjectWorkspaces(
+    projectId: string,
+    reason: WorkspaceStopReason,
+  ): Promise<void> {
+    if (!this.workspaces) return;
+    try {
+      await this.workspaces.stopAllForProject(projectId, reason);
+    } catch (error) {
+      await recordAuditSafely(
+        this.audit,
+        'workspace.stopFailed',
+        projectId,
+        { reason, error: errorMessage(error) },
+        'workspace',
       );
     }
   }
@@ -549,7 +592,10 @@ export class RunService {
         throw error;
       }
     } else {
-      if (state.nodes[nodeId]?.status === 'done') return { state };
+      if (state.nodes[nodeId]?.status === 'done') {
+        await this.stopWorkspace(run.project_id, nodeId, 'submitted');
+        return { state };
+      }
       if (state.nodes[nodeId]?.status === 'ready') {
         state = await this.applyWithRetry(runId, {
           id: randomUUID(),
@@ -569,7 +615,10 @@ export class RunService {
         });
       } catch (error) {
         const latest = await this.load(runId);
-        if (latest.state.nodes[nodeId]?.status === 'done') return { state: latest.state };
+        if (latest.state.nodes[nodeId]?.status === 'done') {
+          await this.stopWorkspace(run.project_id, nodeId, 'submitted');
+          return { state: latest.state };
+        }
         throw error;
       }
     }
@@ -580,6 +629,9 @@ export class RunService {
       before,
       after: state.nodes[nodeId]?.status,
     });
+    if (action === 'submit') {
+      await this.stopWorkspace(run.project_id, nodeId, 'submitted');
+    }
     return { state };
   }
 }
