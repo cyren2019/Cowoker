@@ -141,6 +141,27 @@ create table if not exists run_events (
 
 create index if not exists run_events_run_seq on run_events(run_id, seq);
 
+create table if not exists usage_records (
+  id bigserial primary key,
+  run_id text not null references runs(id) on delete cascade,
+  node_id text not null,
+  round integer not null default 1,
+  attempt integer not null default 1,
+  session_id text,
+  provider text,
+  model text,
+  tokens_used bigint,
+  context_size bigint,
+  cost_usd numeric(14,6),
+  tool_calls integer,
+  duration_ms integer,
+  transcript_path text,
+  created_at timestamptz not null default now()
+);
+
+create index if not exists usage_records_run_node
+  on usage_records(run_id, node_id, created_at);
+
 create table if not exists audit_records (
   id bigserial primary key,
   actor_id text,
@@ -166,7 +187,7 @@ insert into role_card_versions (id, card_id, version, goal, process, inputs, out
     '合理引用输入版本并发布可交接的成果。',
     '需求说明、研发基线',
     '代码或设计成果、验证说明',
-    '{"harness":"fake","model":"deepseek-v4-flash","prompt":"根据任务输入完成实现，记录假设、产物与验证结果。"}'::jsonb),
+    '{"harness":"pi","model":"deepseek/deepseek-flash","prompt":"根据任务输入完成实现，记录假设、产物与验证结果。"}'::jsonb),
   ('role-test-v1', 'role-test', 1,
     '独立验证交付物与验收条件',
     '核对版本，执行测试并记录未通过的场景。',
@@ -186,6 +207,13 @@ insert into role_card_versions (id, card_id, version, goal, process, inputs, out
     '仿真结果、异常清单',
     null)
 on conflict (id) do nothing;
+
+-- #3: the seeded developer card must use pi's provider/model format so the
+-- real harness can resolve a project credential. Only migrate the old default.
+update role_card_versions
+   set agent_profile = '{"harness":"pi","model":"deepseek/deepseek-flash","prompt":"根据任务输入完成实现，记录假设、产物与验证结果。"}'::jsonb
+ where id = 'role-dev-v1'
+   and (agent_profile is null or agent_profile->>'model' = 'deepseek-v4-flash');
 `;
 
 async function seedAdmin(pool: Pool): Promise<void> {

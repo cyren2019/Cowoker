@@ -222,6 +222,19 @@ async function main() {
   const events = await request('GET', `/runs/${runId}/events`);
   check(Array.isArray(events.data) && events.data.length >= 6, `运行事件完整 (${events.data?.length ?? 0})`);
 
+  const runUsage = await request('GET', `/runs/${runId}/usage`);
+  check(
+    runUsage.status === 200 && Array.isArray(runUsage.data?.records),
+    `运行用量可查询 (${runUsage.status})`,
+  );
+  const nodeUsage = await request('GET', `/runs/${runId}/nodes/build/usage`);
+  check(
+    nodeUsage.status === 200 && nodeUsage.data?.nodeId === 'build',
+    '节点用量可按节点查询',
+  );
+  const fakeTranscript = await request('GET', `/runs/${runId}/nodes/build/transcript`);
+  check(fakeTranscript.status === 404, 'fake harness 不产生真实 transcript (404)');
+
   const throttleUser = `throttle-${Date.now()}`;
   let lastStatus = 0;
   for (let attempt = 0; attempt < 6; attempt += 1) {

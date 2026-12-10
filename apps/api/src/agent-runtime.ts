@@ -1,5 +1,12 @@
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import path from 'node:path';
 import { recordAuditSafely, type AuditSink } from './audit-sink';
 import {
@@ -7,14 +14,49 @@ import {
   HARNESS_CONTAINER_KIND,
   stopFailureAction,
   type ContainerRunner,
+  type ContainerSpec,
 } from './container-runner';
 import { errorMessage } from './errors';
 import { DATA_DIR } from './paths';
+import {
+  buildPiAgentConfig,
+  HarnessConfigError,
+  parseModelReference,
+  type ResolvedProjectCredential,
+} from './provider-config';
+import {
+  buildSessionBrief,
+  HARNESS_AGENT_DIR,
+  HARNESS_CONTROL_DIR,
+  HARNESS_SHARED_DIR,
+  HARNESS_UPSTREAM_ROOT,
+  HARNESS_WORK_DIR,
+  MASKED_CONTEXT_FILES,
+  renderSessionBriefPrompt,
+} from './session-brief';
 
 /** A directory an agent may read as an input: an upstream node's private directory. */
 export interface UpstreamDirectory {
   nodeId: string;
   dir: string;
+}
+
+export interface AgentProfile {
+  harness?: string;
+  model?: string;
+  prompt?: string;
+}
+
+export interface AgentRoleCard {
+  versionId: string;
+  cardId?: string;
+  name?: string;
+  version?: number;
+  goal: string;
+  process: string;
+  inputs: string;
+  outputs: string;
+  agentProfile: AgentProfile | null;
 }
 
 export interface AgentExecution {
@@ -27,26 +69,78 @@ export interface AgentExecution {
   /** Host path of the node private directory. */
   nodeDir: string;
   upstream: UpstreamDirectory[];
+  /** Host path of the project shared directory (mounted read-only). */
+  projectSharedDir: string;
+  roleCard: AgentRoleCard | null;
+  /** Why the bound role card could not be read, when the lookup itself failed. */
+  roleCardError?: string | null;
+  /** Role-card model in `provider/model` form. */
+  model: string | null;
+  /** Role-card prompt/task for this node. */
+  prompt: string | null;
+  /** Node-level output declaration, falling back to the role card's outputs. */
+  outputs: string | null;
+}
+
+export interface AgentUsage {
+  sessionId?: string | null;
+  provider?: string;
+  model?: string;
+  tokensUsed?: number | null;
+  contextSize?: number | null;
+  costUsd?: number | null;
+  toolCalls?: number | null;
+  durationMs?: number | null;
+  /** Path relative to the API data directory. */
+  transcriptPath?: string | null;
 }
 
 export type AgentRunOutcome =
-  | { ok: true; summary?: string }
-  | { ok: false; error: string };
+  | { ok: true; summary?: string; usage?: AgentUsage }
+  | { ok: false; error: string; usage?: AgentUsage };
+
+export type UsageRecord = AgentUsage & {
+  runId: string;
+  nodeId: string;
+  round: number;
+  attempt: number;
+};
 
 /**
  * Agent nodes execute only through this port (ADR-0004, ADR-0005).
- * The real implementation runs a harness container; tests and local demos use
- * FakeAgentRuntime via an explicit AGENT_RUNTIME=fake opt-in.
+ * The real implementation runs a pi harness container; tests and local demos
+ * use FakeAgentRuntime via an explicit AGENT_RUNTIME=fake opt-in.
  */
 export interface AgentRuntime {
   execute(execution: AgentExecution): Promise<AgentRunOutcome>;
   shutdown(): Promise<void>;
 }
 
-/** Run-state transitions the executor reports back to the coordinator. */
+/** Run-state transitions and metering the executor reports to the coordinator. */
 export interface AgentNodeSink {
   done(runId: string, nodeId: string, note?: string): Promise<void>;
   fail(runId: string, nodeId: string, error: string): Promise<void>;
+  usage?(record: UsageRecord): Promise<void>;
+}
+
+/** Minimal credential boundary so the runtime stays testable without a database. */
+export interface CredentialResolver {
+  resolve(projectId: string, provider: string): Promise<ResolvedProjectCredential | null>;
+}
+
+function usageAudit(usage: AgentUsage | undefined): Record<string, unknown> {
+  if (!usage) return {};
+  return Object.fromEntries(
+    Object.entries({
+      sessionId: usage.sessionId,
+      provider: usage.provider,
+      model: usage.model,
+      tokensUsed: usage.tokensUsed,
+      costUsd: usage.costUsd,
+      toolCalls: usage.toolCalls,
+      transcriptPath: usage.transcriptPath,
+    }).filter(([, value]) => value !== undefined && value !== null),
+  );
 }
 
 export class AgentNodeExecutor {
@@ -78,6 +172,8 @@ export class AgentNodeExecutor {
       return;
     }
 
+    await this.recordUsage(execution, outcome.usage);
+
     if (outcome.ok) {
       try {
         await this.sink.done(
@@ -97,6 +193,7 @@ export class AgentNodeExecutor {
       }
       await recordAuditSafely(this.audit, 'agent.runtime.completed', target, {
         ...detail,
+        ...usageAudit(outcome.usage),
         summary: outcome.summary,
       }, 'agent runtime');
       return;
@@ -104,9 +201,29 @@ export class AgentNodeExecutor {
 
     await recordAuditSafely(this.audit, 'agent.runtime.failed', target, {
       ...detail,
+      ...usageAudit(outcome.usage),
       error: outcome.error,
     }, 'agent runtime');
     await this.sink.fail(execution.runId, execution.nodeId, outcome.error);
+  }
+
+  /** A metering failure must not hide the domain outcome. */
+  private async recordUsage(
+    execution: AgentExecution,
+    usage: AgentUsage | undefined,
+  ): Promise<void> {
+    if (!usage || !this.sink.usage) return;
+    try {
+      await this.sink.usage({
+        runId: execution.runId,
+        nodeId: execution.nodeId,
+        round: execution.round,
+        attempt: execution.attempt,
+        ...usage,
+      });
+    } catch (error) {
+      console.error('[executor] usage:', error);
+    }
   }
 }
 
@@ -142,98 +259,149 @@ export class FakeAgentRuntime implements AgentRuntime {
 }
 
 export const DEFAULT_HARNESS_IMAGE = 'cowoker/harness-pi:1.9.0';
+export const DEFAULT_PI_COMMAND = '/app/bin/pi-cowoker';
 
 export interface ContainerAgentRuntimeOptions {
   runner: ContainerRunner;
   image: string;
   audit?: AuditSink;
+  /** Resolves encrypted project credentials for the role-card provider. */
+  credentials?: CredentialResolver;
   /** Grace period before the Docker daemon kills a stopping container. */
   stopGraceSeconds?: number;
   /** The API process's data root, e.g. /data. */
   dataDir?: string;
   /** The same directory as seen by the Docker daemon (bind/volume mountpoint). */
   hostDataDir?: string;
+  /** Prompt timeout forwarded to the in-container session runner. */
+  promptTimeoutMs?: number;
+}
+
+interface HarnessSessionResult {
+  ok?: boolean;
+  summary?: string;
+  error?: string;
+  stopReason?: string;
+  sessionId?: string;
+  model?: string;
+  usage?: {
+    tokensUsed?: number;
+    contextSize?: number;
+    costUsd?: number | null;
+  };
+  toolCalls?: number;
+  durationMs?: number;
+}
+
+interface PreparedSession {
+  sessionId: string;
+  sessionRoot: string;
+  agentDir: string;
+  controlDir: string;
+  spec: ContainerSpec;
+  provider: string;
+  model: string;
 }
 
 /**
- * Production AgentRuntime (ADR-0005). M1 runs the harness image to completion
- * and uses the exit code; #3 replaces the inside of the container with an ACP
- * session, keeping the labels, mounts, and lifecycle managed here.
+ * Production AgentRuntime (ADR-0005, ADR-0009/0010/0011). The harness image
+ * runs a pi ACP session inside the container and writes result/transcript
+ * files through the /control mount; the exit code and result file decide the
+ * node outcome.
  */
 export class ContainerAgentRuntime implements AgentRuntime {
   private readonly runner: ContainerRunner;
   private readonly image: string;
   private readonly audit?: AuditSink;
+  private readonly credentials?: CredentialResolver;
   private readonly stopGraceSeconds: number;
-  private readonly dataDir?: string;
-  private readonly hostDataDir?: string;
+  private readonly dataDir: string;
+  private readonly hostDataDir: string;
+  private readonly promptTimeoutMs: number;
   private readonly active = new Map<string, { runId: string; nodeId: string }>();
 
   constructor(options: ContainerAgentRuntimeOptions) {
     this.runner = options.runner;
     this.image = options.image;
     this.audit = options.audit;
+    this.credentials = options.credentials;
     this.stopGraceSeconds = options.stopGraceSeconds ?? 10;
-    this.dataDir = options.dataDir;
-    this.hostDataDir = options.hostDataDir ?? options.dataDir;
+    this.dataDir = options.dataDir ?? DATA_DIR;
+    this.hostDataDir = options.hostDataDir ?? this.dataDir;
+    this.promptTimeoutMs = options.promptTimeoutMs ?? 30 * 60 * 1000;
   }
 
   async execute(execution: AgentExecution): Promise<AgentRunOutcome> {
-    let spec;
+    let prepared: PreparedSession;
     try {
-      spec = {
-        image: this.image,
-        name: `cowoker-harness-${execution.nodeId}-${randomUUID().slice(0, 8)}`,
-        labels: {
-          [COWOKER_LABELS.managed]: 'true',
-          [COWOKER_LABELS.run]: execution.runId,
-          [COWOKER_LABELS.project]: execution.projectId,
-          [COWOKER_LABELS.node]: execution.nodeId,
-          [COWOKER_LABELS.kind]: HARNESS_CONTAINER_KIND,
-        },
-        env: {
-          COWOKER_EXECUTION: JSON.stringify({
-            runId: execution.runId,
-            projectId: execution.projectId,
-            nodeId: execution.nodeId,
-            nodeName: execution.nodeName,
-            round: execution.round,
-            attempt: execution.attempt,
-            upstream: execution.upstream.map((item) => ({
-              nodeId: item.nodeId,
-              path: `/upstream/${item.nodeId}`,
-            })),
-          }),
-        },
-        mounts: [
-          { source: this.hostPath(execution.nodeDir), target: '/work' },
-          ...execution.upstream.map((item) => ({
-            source: this.hostPath(item.dir),
-            target: `/upstream/${item.nodeId}`,
-            readOnly: true,
-          })),
-        ],
-        workingDir: '/work',
-      };
+      prepared = await this.prepare(execution);
     } catch (error) {
       return { ok: false, error: errorMessage(error) };
     }
 
     let id: string;
     try {
-      id = (await this.runner.start(spec)).id;
+      id = (await this.runner.start(prepared.spec)).id;
     } catch (error) {
+      this.removeAgentConfig(prepared);
       return { ok: false, error: errorMessage(error) };
     }
 
     this.active.set(id, { runId: execution.runId, nodeId: execution.nodeId });
     try {
       const { exitCode } = await this.runner.wait(id);
-      if (exitCode !== 0) {
-        const logs = await this.runner.logs(id, { tail: 40 }).catch(() => '');
-        return { ok: false, error: harnessExitError(exitCode, logs) };
+      const result = this.readResult(prepared.controlDir);
+      const usage = this.usageFrom(result, prepared);
+
+      if (result) {
+        if (result.stopReason === 'cancelled') {
+          return { ok: false, error: 'harness 会话被取消', usage };
+        }
+        if (result.stopReason === 'refusal') {
+          return {
+            ok: false,
+            error: `harness 会话被模型拒绝${result.error ? `：${result.error}` : ''}`,
+            usage,
+          };
+        }
+        if (result.ok === false) {
+          return { ok: false, error: this.resultError(result, exitCode), usage };
+        }
+        if (exitCode !== 0) {
+          return {
+            ok: false,
+            error: await this.exitError(id, exitCode, result.error),
+            usage,
+          };
+        }
+        if (result.ok !== true) {
+          return {
+            ok: false,
+            error: 'harness 会话结果缺少 ok 标记，无法确认节点完成。',
+            usage,
+          };
+        }
+        return {
+          ok: true,
+          summary:
+            result.summary?.trim() ||
+            `pi 会话完成（${result.stopReason ?? 'end_turn'}）`,
+          usage,
+        };
       }
-      return { ok: true, summary: 'harness completed' };
+
+      if (exitCode !== 0) {
+        return {
+          ok: false,
+          error: await this.exitError(id, exitCode),
+          usage,
+        };
+      }
+      return {
+        ok: false,
+        error: 'harness 未写出会话结果（result.json），无法确认节点完成。',
+        usage,
+      };
     } catch (error) {
       return { ok: false, error: `harness 执行失败：${errorMessage(error)}` };
     } finally {
@@ -241,23 +409,277 @@ export class ContainerAgentRuntime implements AgentRuntime {
       await this.runner
         .remove(id)
         .catch((error) => console.error('[runtime] 清理容器失败:', errorMessage(error)));
+      this.removeAgentConfig(prepared);
+    }
+  }
+
+  /**
+   * Resolves the model and credential before any container starts, then writes
+   * the per-session pi config and the session brief into mounted directories.
+   */
+  private async prepare(execution: AgentExecution): Promise<PreparedSession> {
+    if (execution.roleCardError) {
+      throw new HarnessConfigError(
+        `无法读取节点绑定的角色卡：${execution.roleCardError}`,
+      );
+    }
+    if (!execution.roleCard) {
+      throw new HarnessConfigError(
+        '智能体节点未绑定角色卡，无法确定模型与任务。请在流水线中为节点选择角色卡版本。',
+      );
+    }
+    const requestedHarness = execution.roleCard.agentProfile?.harness;
+    if (
+      typeof requestedHarness === 'string' &&
+      requestedHarness.trim() &&
+      requestedHarness.trim().toLowerCase() !== 'pi'
+    ) {
+      throw new HarnessConfigError(
+        `角色卡指定的 harness「${requestedHarness}」不受支持；M1 只支持 pi。`,
+      );
+    }
+    const modelRef = parseModelReference(execution.model);
+    if (!this.credentials) {
+      throw new HarnessConfigError('模型凭据解析器不可用，无法启动智能体会话。');
+    }
+
+    let credential: ResolvedProjectCredential | null;
+    try {
+      credential = await this.credentials.resolve(execution.projectId, modelRef.provider);
+    } catch (error) {
+      throw new HarnessConfigError(
+        `无法读取项目凭据（provider「${modelRef.provider}」）：${errorMessage(error)}`,
+      );
+    }
+    if (!credential) {
+      throw new HarnessConfigError(
+        `项目未配置 provider「${modelRef.provider}」的模型凭据。` +
+          '请联系项目负责人或系统管理员在项目设置中填写。',
+      );
+    }
+
+    const config = buildPiAgentConfig({ model: modelRef, credential });
+    const provider = modelRef.provider;
+    const model = `${provider}/${modelRef.modelId}`;
+    const sessionId = randomUUID();
+    const sessionRoot = path.join(
+      this.dataDir,
+      'harness-sessions',
+      execution.runId,
+      execution.nodeId,
+      sessionId,
+    );
+    const agentDir = path.join(sessionRoot, 'agent');
+    const controlDir = path.join(sessionRoot, 'control');
+
+    try {
+      mkdirSync(execution.nodeDir, { recursive: true });
+      mkdirSync(execution.projectSharedDir, { recursive: true });
+      for (const upstream of execution.upstream) {
+        mkdirSync(upstream.dir, { recursive: true });
+      }
+
+      mkdirSync(agentDir, { recursive: true, mode: 0o700 });
+      mkdirSync(controlDir, { recursive: true });
+      chmodSync(agentDir, 0o700);
+
+      this.writeSecret(agentDir, 'settings.json', config.settings);
+      if (config.models) this.writeSecret(agentDir, 'models.json', config.models);
+      if (config.auth !== undefined) this.writeSecret(agentDir, 'auth.json', config.auth);
+
+      const brief = buildSessionBrief({
+        runId: execution.runId,
+        projectId: execution.projectId,
+        nodeId: execution.nodeId,
+        nodeName: execution.nodeName,
+        round: execution.round,
+        attempt: execution.attempt,
+        model,
+        provider,
+        roleCard: execution.roleCard,
+        upstream: execution.upstream,
+        outputs: execution.outputs,
+        task: execution.prompt,
+      });
+      writeFileSync(
+        path.join(controlDir, 'execution.json'),
+        JSON.stringify(
+          {
+            brief,
+            prompt: renderSessionBriefPrompt(brief),
+            model,
+            cwd: '/work',
+            timeoutMs: this.promptTimeoutMs,
+          },
+          null,
+          2,
+        ),
+        { encoding: 'utf8', mode: 0o600 },
+      );
+
+      const mask = this.ensureMask();
+      return {
+        sessionId,
+        sessionRoot,
+        agentDir,
+        controlDir,
+        provider,
+        model,
+        spec: this.containerSpec(execution, { agentDir, controlDir, mask }),
+      };
+    } catch (error) {
+      rmSync(sessionRoot, { recursive: true, force: true });
+      throw error;
+    }
+  }
+
+  private containerSpec(
+    execution: AgentExecution,
+    paths: {
+      agentDir: string;
+      controlDir: string;
+      mask: { emptyDir: string; emptyFile: string };
+    },
+  ): ContainerSpec {
+    const contextMasks = MASKED_CONTEXT_FILES.map((target) => ({
+      source: this.hostPath(paths.mask.emptyFile),
+      target,
+      readOnly: true,
+    }));
+
+    return {
+      image: this.image,
+      name: `cowoker-harness-${execution.nodeId}-${randomUUID().slice(0, 8)}`,
+      labels: {
+        [COWOKER_LABELS.managed]: 'true',
+        [COWOKER_LABELS.run]: execution.runId,
+        [COWOKER_LABELS.project]: execution.projectId,
+        [COWOKER_LABELS.node]: execution.nodeId,
+        [COWOKER_LABELS.kind]: HARNESS_CONTAINER_KIND,
+      },
+      env: {
+        PI_CODING_AGENT_DIR: HARNESS_AGENT_DIR,
+        PI_ACP_PI_COMMAND: DEFAULT_PI_COMMAND,
+        PI_SKIP_VERSION_CHECK: '1',
+        COWOKER_SESSION_DIR: HARNESS_CONTROL_DIR,
+        COWOKER_RUN_ID: execution.runId,
+        COWOKER_NODE_ID: execution.nodeId,
+        HOME: '/tmp',
+      },
+      mounts: [
+        { source: this.hostPath(execution.nodeDir), target: HARNESS_WORK_DIR },
+        {
+          source: this.hostPath(paths.mask.emptyDir),
+          target: `${HARNESS_WORK_DIR}/.pi`,
+          readOnly: true,
+        },
+        ...contextMasks,
+        { source: this.hostPath(paths.agentDir), target: HARNESS_AGENT_DIR },
+        { source: this.hostPath(paths.controlDir), target: HARNESS_CONTROL_DIR },
+        {
+          source: this.hostPath(execution.projectSharedDir),
+          target: HARNESS_SHARED_DIR,
+          readOnly: true,
+        },
+        ...execution.upstream.map((item) => ({
+          source: this.hostPath(item.dir),
+          target: `${HARNESS_UPSTREAM_ROOT}/${item.nodeId}`,
+          readOnly: true,
+        })),
+      ],
+      workingDir: HARNESS_WORK_DIR,
+    };
+  }
+
+  private writeSecret(directory: string, name: string, value: unknown): void {
+    const content = typeof value === 'string' ? value : JSON.stringify(value, null, 2);
+    writeFileSync(path.join(directory, name), `${content}\n`, {
+      encoding: 'utf8',
+      mode: 0o600,
+    });
+    chmodSync(path.join(directory, name), 0o600);
+  }
+
+  private ensureMask(): { emptyDir: string; emptyFile: string } {
+    const emptyDir = path.join(this.dataDir, 'harness', 'mask', 'empty-dir');
+    const emptyFile = path.join(this.dataDir, 'harness', 'mask', 'empty-file');
+    mkdirSync(emptyDir, { recursive: true });
+    if (!existsSync(emptyFile)) writeFileSync(emptyFile, '');
+    return { emptyDir, emptyFile };
+  }
+
+  private readResult(controlDir: string): HarnessSessionResult | null {
+    const file = path.join(controlDir, 'result.json');
+    try {
+      const parsed = JSON.parse(readFileSync(file, 'utf8'));
+      return parsed && typeof parsed === 'object' ? (parsed as HarnessSessionResult) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private usageFrom(
+    result: HarnessSessionResult | null,
+    prepared: PreparedSession,
+  ): AgentUsage {
+    const transcript = path.join(prepared.controlDir, 'transcript.jsonl');
+    const transcriptPath = existsSync(transcript)
+      ? path.relative(this.dataDir, transcript)
+      : null;
+
+    return {
+      sessionId: result?.sessionId ?? prepared.sessionId,
+      provider: prepared.provider,
+      model: result?.model ?? prepared.model,
+      tokensUsed: finiteNumber(result?.usage?.tokensUsed),
+      contextSize: finiteNumber(result?.usage?.contextSize),
+      costUsd:
+        result?.usage?.costUsd === null
+          ? null
+          : finiteNumber(result?.usage?.costUsd),
+      toolCalls: finiteNumber(result?.toolCalls),
+      durationMs: finiteNumber(result?.durationMs),
+      transcriptPath,
+    };
+  }
+
+  private resultError(result: HarnessSessionResult, exitCode: number): string {
+    const message = result.error?.trim();
+    if (message) return message;
+    return `harness 会话失败（退出码 ${exitCode}），result.json 未给出原因。`;
+  }
+
+  private async exitError(
+    id: string,
+    exitCode: number,
+    detail?: string,
+  ): Promise<string> {
+    const logs = await this.runner.logs(id, { tail: 40 }).catch(() => '');
+    return harnessExitError(exitCode, logs, detail);
+  }
+
+  private removeAgentConfig(prepared: PreparedSession): void {
+    try {
+      rmSync(prepared.agentDir, { recursive: true, force: true });
+    } catch (error) {
+      console.error('[runtime] 清理会话配置失败:', errorMessage(error));
     }
   }
 
   /**
    * Docker resolves bind sources on the host, not inside the API container.
    * When the API sees its data volume at a different path than the daemon
-   * does, translate /data/... to the volume mountpoint.
+   * does, translate the data root to the volume mountpoint.
    */
   private hostPath(containerPath: string): string {
-    if (!this.dataDir || !this.hostDataDir || this.dataDir === this.hostDataDir) {
-      return containerPath;
-    }
-    const relative = path.posix.relative(this.dataDir, containerPath);
+    if (this.dataDir === this.hostDataDir) return containerPath;
+    const dataDir = this.dataDir.replace(/\\/g, '/');
+    const hostDataDir = this.hostDataDir.replace(/\\/g, '/');
+    const relative = path.posix.relative(dataDir, containerPath.replace(/\\/g, '/'));
     if (!relative || relative.startsWith('..') || path.posix.isAbsolute(relative)) {
-      throw new Error(`节点私有目录不在 DATA_DIR 内：${containerPath}`);
+      throw new Error(`挂载目录不在 DATA_DIR 内：${containerPath}`);
     }
-    return path.posix.join(this.hostDataDir, relative);
+    return path.posix.join(hostDataDir, relative);
   }
 
   /** Stops every tracked harness container; stop timeouts are audited. */
@@ -287,25 +709,45 @@ export class ContainerAgentRuntime implements AgentRuntime {
   }
 }
 
-function harnessExitError(exitCode: number, logs: string): string {
+function finiteNumber(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+function harnessExitError(exitCode: number, logs: string, detail?: string): string {
   const tail = logs
     .trim()
     .split('\n')
     .slice(-20)
     .join('\n');
-  return `harness 退出码 ${exitCode}${tail ? `：${tail}` : ''}`;
+  const reason = detail?.trim();
+  return [
+    `harness 退出码 ${exitCode}`,
+    reason && !tail.includes(reason) ? reason : '',
+    tail,
+  ]
+    .filter(Boolean)
+    .join('：');
 }
 
 export type AgentRuntimeMode = 'fake' | 'container';
 
 /**
  * The container runtime is the default. Fake is an explicit opt-in for tests
- * and the local demo, never a silent fallback.
+ * and the local demo, never a silent fallback and never available in
+ * production.
  */
 export function resolveAgentRuntimeMode(env: NodeJS.ProcessEnv = process.env): AgentRuntimeMode {
   const raw = (env.AGENT_RUNTIME ?? '').trim().toLowerCase();
   if (!raw) return 'container';
-  if (raw === 'fake' || raw === 'container') return raw;
+  if (raw === 'fake') {
+    if ((env.NODE_ENV ?? '').trim().toLowerCase() === 'production') {
+      throw new Error(
+        'AGENT_RUNTIME=fake 只能用于非生产环境。生产部署请使用 container 运行时并构建 harness 镜像。',
+      );
+    }
+    return 'fake';
+  }
+  if (raw === 'container') return 'container';
   throw new Error(`未知 AGENT_RUNTIME：${raw}（可选值：fake、container）`);
 }
 
@@ -313,12 +755,14 @@ export interface CreateAgentRuntimeOptions {
   env?: NodeJS.ProcessEnv;
   runner: ContainerRunner;
   audit?: AuditSink;
+  credentials?: CredentialResolver;
 }
 
 export function createAgentRuntime({
   env = process.env,
   runner,
   audit,
+  credentials,
 }: CreateAgentRuntimeOptions): AgentRuntime {
   const mode = resolveAgentRuntimeMode(env);
   if (mode === 'fake') {
@@ -337,9 +781,11 @@ export function createAgentRuntime({
     runner,
     image: env.HARNESS_IMAGE?.trim() || DEFAULT_HARNESS_IMAGE,
     audit,
+    credentials,
     stopGraceSeconds: positiveInt(env.HARNESS_STOP_GRACE_SECONDS, 10),
     dataDir: DATA_DIR,
     hostDataDir: hostDataDir || DATA_DIR,
+    promptTimeoutMs: positiveInt(env.HARNESS_PROMPT_TIMEOUT_MS, 30 * 60 * 1000),
   });
 }
 

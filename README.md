@@ -2,7 +2,7 @@
 
 面向工控研发团队的本地部署协作平台。项目是一条版本化流水线，节点是工作项；人工节点与智能体节点通过节点私有目录中的交付物交接。
 
-当前仓库处于 **M1（骨架与最小闭环）**：登录/会话、项目与成员、流水线画布、角色卡版本、带事件溯源的运行状态机、智能体运行时端口（假 harness 可显式启用）与标签化容器运行时、项目级模型凭据、节点工作区文件、审计与 Docker Compose 已打通。真实 ACP harness、code-server 工作区与完整权限矩阵仍在后续迭代（见文末）。
+当前仓库处于 **M1（骨架与最小闭环）**：登录/会话、项目与成员、流水线画布、角色卡版本、带事件溯源的运行状态机、真实 pi（`1.9.0`）ACP harness 与标签化容器运行时、项目级模型凭据、节点工作区文件、会话 transcript 与用量、审计与 Docker Compose 已打通。code-server 工作区、取消/并发预检与完整权限矩阵仍在后续迭代（见文末）。
 
 - 设计文档：[v1 规格](docs/product/v1-spec.md) · [实施计划](docs/product/v1-implementation-plan.md) · [术语表](GLOSSARY.md)
 - 关键决策：[ADR](docs/adr/)
@@ -20,7 +20,8 @@ docker compose -f infra/docker-compose.yml up -d --build --wait
 
 打开 <http://localhost:8080>，用 `admin` 与 `infra/.env` 中的 `ADMIN_PASSWORD` 登录。
 
-- `.env.example` 中的 `AGENT_RUNTIME=fake` 是 M1 演示设置，智能体节点执行假 harness；真实 harness 需设为 `container`，并提供 `HARNESS_IMAGE` 与宿主机数据路径 `DATA_HOST_DIR`。
+- `.env.example` 默认是**本地演示**：`NODE_ENV=development` + `AGENT_RUNTIME=fake`，智能体节点执行假 harness，不需要 Docker 镜像或模型凭据。生产环境（`NODE_ENV=production`）会拒绝 fake；已有的 `infra/.env` 若仍在用 fake，请补上 `NODE_ENV=development` 或切换到真实 harness。
+- 真实 pi harness：先 `npm run build:harness` 构建 `cowoker/harness-pi:1.9.0`，再把 `AGENT_RUNTIME` 设为 `container`、`NODE_ENV` 设为 `production`，并设置 `DATA_HOST_DIR`（数据卷在 Docker 宿主机上的路径）；项目负责人/管理员在项目设置里填写对应 provider 的模型凭据。
 - API 通过 `/var/run/docker.sock` 按标签管理 harness 容器；API 启动时会清理没有活跃运行引用的孤儿容器。
 - `postgres` 与 `api` 只绑定 `127.0.0.1`，对外入口只有 web 的 `8080`。
 - 管理员密码由 `ADMIN_PASSWORD` 管理：API 每次启动会把 `admin` 的密码同步为该值。
@@ -28,6 +29,38 @@ docker compose -f infra/docker-compose.yml up -d --build --wait
 - 数据卷：`cowoker-pg`（数据库）与 `cowoker-data`（节点工作目录）。
 
 `infra/.env` 已被 git 忽略，**不要提交**。
+
+## 真实 pi harness
+
+镜像定义在 [infra/harness](infra/harness/)：pi `1.9.0` + `pi-acp@0.0.36`，版本固定。
+
+```bash
+npm run build:harness   # docker build -t cowoker/harness-pi:1.9.0 infra/harness
+```
+
+启用真实执行：
+
+```dotenv
+NODE_ENV=production
+AGENT_RUNTIME=container
+HARNESS_IMAGE=cowoker/harness-pi:1.9.0
+# docker volume inspect infra_cowoker-data --format '{{ .Mountpoint }}'
+DATA_HOST_DIR=/var/lib/docker/volumes/infra_cowoker-data/_data
+```
+
+项目负责人/管理员在项目设置中填写模型凭据。角色卡的 `agentProfile.model` 用 pi 的 `provider/model` 格式（如 `deepseek/deepseek-flash`），provider 前缀决定使用哪条项目凭据：
+
+- `api_key`：平台内置 `deepseek`、`openai` 的接入配置，生成临时 `models.json`。
+- `auth_json`：原样写入临时 `auth.json`，用于其他 provider。
+
+内置接入暂不带模型单价，因此 usage 始终记录 token，成本只在适配器上报时记录（当前可能为空或 0）。
+
+每个智能体节点启动一个容器：节点私有目录可写、祖先节点目录与项目共享目录只读、临时配置目录只挂给该容器；项目 `.pi/` 与 `AGENTS.md`/`CLAUDE.md` 由包装器和空挂载双重遮蔽（ADR-0010）。会话的 `transcript.jsonl`/`transcript.md` 与 `result.json` 落在数据卷的 `harness-sessions/` 下，transcript 路径随用量记录保存。缺角色卡、缺 provider 凭据、模型格式错误、harness 异常都会让节点 `failed` 并给出可读原因。
+
+查询接口：
+
+- `GET /api/runs/:id/usage`、`GET /api/runs/:id/nodes/:nodeId/usage`
+- `GET /api/runs/:id/nodes/:nodeId/transcript`
 
 ## 本地开发
 
@@ -56,12 +89,13 @@ npm run dev:web
 
 ```bash
 npm run build          # API tsc + Web Vite
-npm test               # 运行状态机单测
+npm test               # 运行状态机、运行时、凭据、用量与服务单测
+npm run test:harness   # harness 会话契约测试（先在 infra/harness 执行 npm install）
 ADMIN_PASSWORD=<与 API 一致> npm run smoke
 # 打容器入口：API_BASE=http://127.0.0.1:8080/api ADMIN_PASSWORD=... npm run smoke
 ```
 
-冒烟覆盖 **agent → 人工 → agent** 完整闭环：未登录拒绝、登录/会话、项目与流水线、环校验、单活跃运行、模型凭据只写不读与 provider 校验、根 agent 自动执行、人工开始/提交、第二个 agent 自动执行、工作区读写与越权/越界拒绝、通用事件白名单、登录限流、运行完成与事件完整性。
+冒烟覆盖 **agent → 人工 → agent** 完整闭环：未登录拒绝、登录/会话、项目与流水线、环校验、单活跃运行、模型凭据只写不读与 provider 校验、根 agent 自动执行、人工开始/提交、第二个 agent 自动执行、工作区读写与越权/越界拒绝、通用事件白名单、登录限流、运行完成与事件完整性、用量与 transcript 查询接口。冒烟使用 `AGENT_RUNTIME=fake`（必须非生产），**不依赖真实模型凭据或 harness 镜像**。
 
 重启恢复另有一项验证：临时在环境里设 `FAKE_HARNESS_DELAY_MS=10000` 重建 api，然后
 
@@ -78,7 +112,7 @@ node scripts/recovery-test.mjs
 ```
 apps/api        NestJS 模块化单体：认证、项目、角色卡、运行引擎、工作区
 apps/web        React + Vite + React Flow 前端
-infra           Docker Compose、环境变量示例、nginx 反代
+infra           Docker Compose、环境变量示例、nginx 反代、pi harness 镜像
 docs            规格、实施计划、ADR
 spikes          M0 技术验证（ACP、code-server、状态机、插件执行器）
 scripts         端到端冒烟脚本
@@ -95,15 +129,17 @@ scripts         端到端冒烟脚本
 - AgentRuntime 端口：智能体节点只经端口执行；`AGENT_RUNTIME=fake` 供测试与本地演示，默认走容器运行时
 - 标签化 ContainerRunner：按运行/节点标签启动、停止、列出容器，启动时清理孤儿容器并写审计
 - 重启恢复先停止旧 harness 容器，再把中断的智能体节点 `fail → retry` 重排
-- 项目级模型凭据：AES-256-GCM 加密、按项目 + provider、负责人/管理员维护、只写不读与审计（harness 注入随 #3）
+- 项目级模型凭据：AES-256-GCM 加密、按项目 + provider、负责人/管理员维护、只写不读与审计；按角色卡模型解析、解密后写入每会话临时 `PI_CODING_AGENT_DIR`
+- 真实 pi `1.9.0` ACP harness：session brief（节点/角色卡/运行轮次/上游产物/输出声明/沙箱策略）、包装器与空挂载遮蔽项目 `.pi` 与上下文文件、可读的缺凭据/预检/harness 错误
+- 会话 transcript 按会话落盘并聚合工具更新；审计只写一条会话摘要；用量按运行/节点查询（token，可用时含 USD 成本）
 - 人工节点派工校验与承担者提交、节点工作区文件 API、智能体目录只读
 - 运行/系统事件审计、容器化部署与健康检查
 
 待续（按实施计划）：
 
-- 真实 pi（`1.9.0`）ACP harness、预认证配置隔离、session brief/transcript
-- 每节点 code-server 与同源反代、共享目录冲突检测
+- harness 生命周期：取消、重跑、并发上限、启动预检（#4）
+- 每节点 code-server 与同源反代、共享目录冲突检测（#5、#6）
 - 角色授予、代理角色、完整节点级权限矩阵（M3）
-- 人工/智能体节点的输出 glob 检查（artifactSpecs）
+- 人工/智能体节点的输出 glob 检查（artifactSpecs，#7）
 - 暂停/恢复/取消/退回裁决的 UI、看板、记忆、工具插件
 - 镜像基于锁文件的可复现构建（M5）

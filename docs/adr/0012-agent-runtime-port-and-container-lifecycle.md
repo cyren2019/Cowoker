@@ -1,6 +1,6 @@
 # 智能体节点经 AgentRuntime 端口执行，容器由标签化 ContainerRunner 管理
 
-> 状态：accepted（M1）；真实 pi 会话在 #3 接入，取消、并发与预检在 #4。
+> 状态：accepted（M1）；真实 pi 会话在 #3 接入，取消、并发与预检在 #4。容器内会话与 `/control` 文件契约见 [ADR-0013](0013-in-container-pi-session-over-control-mounts.md)。
 
 智能体节点的执行从协调器里的假 harness 逻辑抽出，只保留一个 **AgentRuntime** 端口（`execute(execution)` / `shutdown()`）。这是对规格 §10.1（`startSession`/`prompt`/`stream`/`cancel`/`usage`/`resume`）的有意收窄：M1 先固定“节点执行走端口”，会话级能力随 #3、#4 扩展。协调器负责状态迁移，执行器只把运行时结果映射成 `node.done` / `node.fail` 并写审计。平台默认使用 **ContainerAgentRuntime**：通过 **ContainerRunner** 启动 harness 容器，等其退出后用退出码判定结果；`AGENT_RUNTIME=fake` 只在测试与本地演示中显式启用，不是回退路径。ContainerRunner 只用最小 Docker HTTP 客户端访问 unix/npipe socket，不引入 dockerode；测试注入 transport，不依赖 Docker。
 

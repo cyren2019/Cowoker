@@ -922,8 +922,8 @@ function RoleCardsPage({ account }: { account: Account }) {
     inputs: '',
     outputs: '',
     agent: true,
-    harness: 'fake',
-    model: 'deepseek-v4-flash',
+    harness: 'pi',
+    model: 'deepseek/deepseek-flash',
     prompt: '',
   });
 
@@ -990,8 +990,8 @@ function RoleCardsPage({ account }: { account: Account }) {
           </label>
           {form.agent && (
             <>
-              <label>Harness<input value={form.harness} onChange={(event) => setForm({ ...form, harness: event.target.value })} /></label>
-              <label>模型<input value={form.model} onChange={(event) => setForm({ ...form, model: event.target.value })} /></label>
+              <label>Harness<input placeholder="pi" value={form.harness} onChange={(event) => setForm({ ...form, harness: event.target.value })} /></label>
+              <label>模型（provider/model）<input placeholder="deepseek/deepseek-flash" value={form.model} onChange={(event) => setForm({ ...form, model: event.target.value })} /></label>
               <label>Prompt<textarea value={form.prompt} onChange={(event) => setForm({ ...form, prompt: event.target.value })} /></label>
             </>
           )}

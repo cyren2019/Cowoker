@@ -1,0 +1,14 @@
+{
+  "name": "cowoker-harness-pi",
+  "private": true,
+  "type": "module",
+  "description": "Cowoker pi harness: runs one ACP session inside the agent container.",
+  "scripts": {
+    "test": "node --test test/session-runner.test.mjs"
+  },
+  "dependencies": {
+    "@agentclientprotocol/sdk": "2.13.2",
+    "@earendil-works/pi-coding-agent": "1.9.0",
+    "pi-acp": "0.0.36"
+  }
+}

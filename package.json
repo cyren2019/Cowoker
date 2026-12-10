@@ -7,9 +7,11 @@
   "scripts": {
     "build": "npm run build --workspaces --if-present",
     "test": "npm run test --workspaces --if-present",
+    "test:harness": "npm --prefix infra/harness test",
     "dev:api": "npm --workspace @cowoker/api run dev",
     "dev:web": "npm --workspace @cowoker/web run dev",
     "smoke": "node scripts/smoke-m1.mjs",
+    "build:harness": "docker build -t cowoker/harness-pi:1.9.0 infra/harness",
     "up": "docker compose -f infra/docker-compose.yml up --build",
     "down": "docker compose -f infra/docker-compose.yml down"
   },

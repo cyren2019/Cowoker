@@ -16,13 +16,16 @@ import {
   Req,
 } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, readFileSync, statSync } from 'node:fs';
+import path from 'node:path';
 import { Pool } from 'pg';
 import {
   AgentNodeExecutor,
   resolveAgentRuntimeMode,
   type AgentExecution,
+  type AgentRoleCard,
   type AgentRuntime,
+  type UsageRecord,
 } from './agent-runtime';
 import { AuditService } from './audit';
 import { recordAuditSafely } from './audit-sink';
@@ -38,7 +41,7 @@ import {
   type RunState,
 } from './engine';
 import { errorMessage } from './errors';
-import { nodeDirectory } from './paths';
+import { DATA_DIR, nodeDirectory, projectSharedDirectory } from './paths';
 import {
   ProjectService,
   ProjectsModule,
@@ -238,6 +241,112 @@ export class RunService {
       createdAt: row.created_at,
       event: row.payload,
     }));
+  }
+
+  /** One row per harness session; a failed session still consumed tokens. */
+  async recordUsage(record: UsageRecord): Promise<void> {
+    await this.pool.query(
+      `insert into usage_records
+         (run_id, node_id, round, attempt, session_id, provider, model,
+          tokens_used, context_size, cost_usd, tool_calls, duration_ms, transcript_path)
+       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
+      [
+        record.runId,
+        record.nodeId,
+        record.round,
+        record.attempt,
+        record.sessionId ?? null,
+        record.provider ?? null,
+        record.model ?? null,
+        record.tokensUsed ?? null,
+        record.contextSize ?? null,
+        record.costUsd ?? null,
+        record.toolCalls ?? null,
+        record.durationMs ?? null,
+        record.transcriptPath ? record.transcriptPath.split(path.sep).join('/') : null,
+      ],
+    );
+  }
+
+  async usage(account: Account, runId: string, nodeId?: string): Promise<any> {
+    const run = await this.load(runId);
+    await this.projects.access(account, run.project_id);
+
+    const values: string[] = [runId];
+    let where = 'run_id = $1';
+    if (nodeId) {
+      values.push(nodeId);
+      where += ' and node_id = $2';
+    }
+    const { rows } = await this.pool.query(
+      `select id, run_id, node_id, round, attempt, session_id, provider, model,
+              tokens_used, context_size, cost_usd, tool_calls, duration_ms,
+              transcript_path, created_at
+         from usage_records
+        where ${where}
+        order by id`,
+      values,
+    );
+
+    const records = rows.map((row) => ({
+      id: Number(row.id),
+      runId: row.run_id,
+      nodeId: row.node_id,
+      round: Number(row.round),
+      attempt: Number(row.attempt),
+      sessionId: row.session_id,
+      provider: row.provider,
+      model: row.model,
+      tokensUsed: row.tokens_used === null ? null : Number(row.tokens_used),
+      contextSize: row.context_size === null ? null : Number(row.context_size),
+      costUsd: row.cost_usd === null ? null : Number(row.cost_usd),
+      toolCalls: row.tool_calls === null ? null : Number(row.tool_calls),
+      durationMs: row.duration_ms === null ? null : Number(row.duration_ms),
+      transcriptPath: row.transcript_path,
+      createdAt: row.created_at,
+    }));
+
+    return {
+      runId,
+      nodeId: nodeId ?? null,
+      records,
+      totals: {
+        sessions: records.length,
+        tokensUsed: records.reduce((sum, item) => sum + (item.tokensUsed ?? 0), 0),
+        costUsd: records.reduce((sum, item) => sum + (item.costUsd ?? 0), 0),
+      },
+    };
+  }
+
+  async transcript(account: Account, runId: string, nodeId: string): Promise<any> {
+    const run = await this.load(runId);
+    await this.projects.access(account, run.project_id);
+
+    const { rows } = await this.pool.query(
+      `select transcript_path from usage_records
+        where run_id = $1 and node_id = $2 and transcript_path is not null
+        order by id desc limit 1`,
+      [runId, nodeId],
+    );
+    if (!rows[0]) throw new NotFoundException('该节点还没有会话 transcript');
+
+    const relative = String(rows[0].transcript_path);
+    const root = path.resolve(DATA_DIR);
+    const file = path.resolve(root, relative.split('/').join(path.sep));
+    if (file !== root && !file.startsWith(root + path.sep)) {
+      throw new NotFoundException('transcript 路径非法');
+    }
+
+    let stat;
+    try {
+      stat = statSync(file);
+    } catch {
+      throw new NotFoundException('transcript 文件不存在');
+    }
+    if (!stat.isFile()) throw new NotFoundException('transcript 不是文件');
+    if (stat.size > 4 * 1024 * 1024) throw new BadRequestException('transcript 过大');
+
+    return { path: relative, content: readFileSync(file, 'utf8') };
   }
 
   async append(
@@ -445,6 +554,29 @@ export class RunsController {
     return this.runs.events(request.account, id);
   }
 
+  @Get('runs/:id/usage')
+  usage(@Req() request: { account: Account }, @Param('id') id: string): Promise<any> {
+    return this.runs.usage(request.account, id);
+  }
+
+  @Get('runs/:id/nodes/:nodeId/usage')
+  nodeUsage(
+    @Req() request: { account: Account },
+    @Param('id') id: string,
+    @Param('nodeId') nodeId: string,
+  ): Promise<any> {
+    return this.runs.usage(request.account, id, nodeId);
+  }
+
+  @Get('runs/:id/nodes/:nodeId/transcript')
+  transcript(
+    @Req() request: { account: Account },
+    @Param('id') id: string,
+    @Param('nodeId') nodeId: string,
+  ): Promise<any> {
+    return this.runs.transcript(request.account, id, nodeId);
+  }
+
   @Post('runs/:id/events')
   append(
     @Req() request: { account: Account },
@@ -495,6 +627,9 @@ export class RunCoordinator implements OnApplicationBootstrap, OnModuleDestroy {
         },
         fail: async (runId, nodeId, error) => {
           await this.runs.appendSystem(runId, { type: 'node.fail', nodeId, error });
+        },
+        usage: async (record) => {
+          await this.runs.recordUsage(record);
         },
       },
       audit,
@@ -582,16 +717,31 @@ export class RunCoordinator implements OnApplicationBootstrap, OnModuleDestroy {
 
         this.inFlight.add(key);
         const graphNode = (run.pipeline.nodes as GraphNode[]).find((item) => item.id === node.id);
-        const execution = this.executionFor(run, node.id, graphNode?.name ?? node.id);
-        this.execute(execution)
+        this.executionFor(run, node.id, graphNode?.name ?? node.id)
+          .then((execution) => this.execute(execution))
           .catch((error) => console.error('[coordinator] execute:', error))
           .finally(() => this.inFlight.delete(key));
       }
     }
   }
 
-  private executionFor(run: RunRecord, nodeId: string, nodeName: string): AgentExecution {
+  private async executionFor(
+    run: RunRecord,
+    nodeId: string,
+    nodeName: string,
+  ): Promise<AgentExecution> {
     const node = run.state.nodes[nodeId];
+    const graphNode = (run.pipeline.nodes as GraphNode[]).find((item) => item.id === nodeId);
+    let roleCard: AgentRoleCard | null = null;
+    let roleCardError: string | null = null;
+    try {
+      roleCard = await this.roleCardFor(graphNode);
+    } catch (error) {
+      roleCardError = errorMessage(error);
+      console.error('[coordinator] role card lookup:', error);
+    }
+    const agentProfile = roleCard?.agentProfile ?? null;
+
     return {
       runId: run.id,
       projectId: run.project_id,
@@ -601,6 +751,49 @@ export class RunCoordinator implements OnApplicationBootstrap, OnModuleDestroy {
       attempt: node.attempt + 1,
       nodeDir: nodeDirectory(run.project_id, nodeId),
       upstream: this.upstreamDirectories(run, nodeId),
+      projectSharedDir: projectSharedDirectory(run.project_id),
+      roleCard,
+      roleCardError,
+      model:
+        typeof agentProfile?.model === 'string' && agentProfile.model.trim()
+          ? agentProfile.model.trim()
+          : null,
+      prompt:
+        typeof agentProfile?.prompt === 'string' && agentProfile.prompt.trim()
+          ? agentProfile.prompt.trim()
+          : null,
+      outputs: declaredOutputs(graphNode, roleCard),
+    };
+  }
+
+  /** The node's bound role-card version, or null when unbound. */
+  private async roleCardFor(graphNode: GraphNode | undefined): Promise<AgentRoleCard | null> {
+    const versionId = graphNode?.roleCardVersionId;
+    if (typeof versionId !== 'string' || !versionId) return null;
+
+    const { rows } = await this.pool.query(
+      `select v.id as version_id, v.card_id, v.version, v.goal, v.process,
+              v.inputs, v.outputs, v.agent_profile, c.name
+         from role_card_versions v
+         join role_cards c on c.id = v.card_id
+        where v.id = $1`,
+      [versionId],
+    );
+    const row = rows[0];
+    if (!row) return null;
+    return {
+      versionId: row.version_id,
+      cardId: row.card_id,
+      name: row.name,
+      version: Number(row.version),
+      goal: row.goal ?? '',
+      process: row.process ?? '',
+      inputs: row.inputs ?? '',
+      outputs: row.outputs ?? '',
+      agentProfile:
+        row.agent_profile && typeof row.agent_profile === 'object'
+          ? row.agent_profile
+          : null,
     };
   }
 
@@ -660,3 +853,17 @@ export class RunCoordinator implements OnApplicationBootstrap, OnModuleDestroy {
   exports: [RunService],
 })
 export class RunsModule {}
+
+/** Node-level output declaration overrides the role card's natural-language outputs. */
+function declaredOutputs(
+  graphNode: GraphNode | undefined,
+  roleCard: AgentRoleCard | null,
+): string | null {
+  const nodeOutputs = graphNode?.outputs;
+  if (typeof nodeOutputs === 'string' && nodeOutputs.trim()) return nodeOutputs.trim();
+  if (Array.isArray(nodeOutputs)) {
+    const joined = nodeOutputs.filter((item): item is string => typeof item === 'string');
+    if (joined.length) return joined.join('、');
+  }
+  return roleCard?.outputs?.trim() || null;
+}

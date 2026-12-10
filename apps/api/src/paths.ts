@@ -11,3 +11,8 @@ export function projectDirectory(projectId: string): string {
 export function nodeDirectory(projectId: string, nodeId: string): string {
   return path.join(projectDirectory(projectId), 'nodes', nodeId);
 }
+
+/** Project shared directory (项目共享目录), mounted read-only for harnesses. */
+export function projectSharedDirectory(projectId: string): string {
+  return path.join(projectDirectory(projectId), 'shared');
+}

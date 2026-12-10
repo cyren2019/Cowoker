@@ -3,9 +3,12 @@ import { AuditService } from './audit';
 import {
   createAgentRuntime,
   type AgentRuntime,
+  type CredentialResolver,
 } from './agent-runtime';
 import { OrphanContainerSweeper } from './container-cleanup';
 import { createDockerRunner, type ContainerRunner } from './container-runner';
+import { ProjectCredentialsService } from './credentials';
+import { ProjectCredentialsModule } from './credentials.module';
 import { AGENT_RUNTIME, CONTAINER_RUNNER } from './runtime.tokens';
 
 @Injectable()
@@ -27,6 +30,7 @@ export class AgentRuntimeLifecycle implements OnModuleDestroy {
  * demo uses AGENT_RUNTIME=fake.
  */
 @Module({
+  imports: [ProjectCredentialsModule],
   providers: [
     {
       provide: CONTAINER_RUNNER,
@@ -34,9 +38,12 @@ export class AgentRuntimeLifecycle implements OnModuleDestroy {
     },
     {
       provide: AGENT_RUNTIME,
-      useFactory: (runner: ContainerRunner, audit: AuditService): AgentRuntime =>
-        createAgentRuntime({ runner, audit }),
-      inject: [CONTAINER_RUNNER, AuditService],
+      useFactory: (
+        runner: ContainerRunner,
+        audit: AuditService,
+        credentials: CredentialResolver,
+      ): AgentRuntime => createAgentRuntime({ runner, audit, credentials }),
+      inject: [CONTAINER_RUNNER, AuditService, ProjectCredentialsService],
     },
     OrphanContainerSweeper,
     AgentRuntimeLifecycle,

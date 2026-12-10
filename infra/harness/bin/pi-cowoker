@@ -1,0 +1,10 @@
+#!/bin/sh
+# ADR-0010: the harness must not load project extensions, skills, prompt
+# templates or context files, even if pi's project trust were relaxed.
+exec /app/node_modules/.bin/pi \
+  --no-approve \
+  --no-extensions \
+  --no-skills \
+  --no-prompt-templates \
+  --no-context-files \
+  "$@"

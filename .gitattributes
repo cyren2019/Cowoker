@@ -1,0 +1,2 @@
+# Harness image scripts run in Linux; keep LF even on Windows checkouts.
+infra/harness/** text eol=lf
