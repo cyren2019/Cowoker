@@ -12,6 +12,17 @@ export interface Member {
   displayName: string;
 }
 
+export interface CredentialSummary {
+  provider: string;
+  configured: boolean;
+  updatedAt: string;
+  updatedBy: {
+    id: string;
+    username: string;
+    displayName: string;
+  };
+}
+
 export interface Project {
   id: string;
   name: string;

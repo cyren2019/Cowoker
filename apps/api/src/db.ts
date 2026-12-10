@@ -103,6 +103,17 @@ create table if not exists project_nodes (
   primary key (project_id, node_id)
 );
 
+create table if not exists project_credentials (
+  project_id text not null references projects(id) on delete cascade,
+  provider text not null,
+  ciphertext text not null,
+  key_version integer not null default 1,
+  format text not null default 'api_key',
+  updated_by text not null references accounts(id),
+  updated_at timestamptz not null default now(),
+  primary key (project_id, provider)
+);
+
 create table if not exists runs (
   id text primary key,
   project_id text not null references projects(id) on delete cascade,

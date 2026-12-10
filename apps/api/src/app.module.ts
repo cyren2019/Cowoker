@@ -2,6 +2,7 @@ import { Module } from '@nestjs/common';
 import { APP_GUARD } from '@nestjs/core';
 import { AuditModule } from './audit';
 import { AuthGuard, AuthModule } from './auth';
+import { ProjectCredentialsModule } from './credentials.module';
 import { DatabaseModule } from './db';
 import { HealthController } from './health';
 import { ProjectsModule } from './projects';
@@ -15,6 +16,7 @@ import { WorkspaceModule } from './workspace';
     AuditModule,
     AuthModule,
     ProjectsModule,
+    ProjectCredentialsModule,
     RoleCardsModule,
     RunsModule,
     WorkspaceModule,

@@ -4,6 +4,7 @@ import { api } from './api';
 import { PipelineCanvas } from './PipelineCanvas';
 import type {
   Account,
+  CredentialSummary,
   FileEntry,
   Graph,
   GraphNode,
@@ -215,6 +216,9 @@ function ProjectPage({ account, projectId }: { account: Account; projectId: stri
   const [run, setRun] = useState<Run | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
   const [memberName, setMemberName] = useState('');
+  const [credentials, setCredentials] = useState<CredentialSummary[]>([]);
+  const [credentialProvider, setCredentialProvider] = useState('');
+  const [credentialSecret, setCredentialSecret] = useState('');
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
@@ -256,6 +260,30 @@ function ProjectPage({ account, projectId }: { account: Account; projectId: stri
 
   const selectedNode = graph.nodes.find((node) => node.id === selected) ?? null;
   const isOwner = account.isAdmin || project?.ownerId === account.id;
+  const typedProvider = credentialProvider.trim().toLowerCase();
+  const typedProviderConfigured = typedProvider
+    ? credentials.some((item) => item.provider === typedProvider)
+    : null;
+
+  useEffect(() => {
+    if (!project || !isOwner) {
+      setCredentials([]);
+      return;
+    }
+    let cancelled = false;
+    setCredentials([]);
+    api
+      .credentials(projectId)
+      .then((list) => {
+        if (!cancelled) setCredentials(list);
+      })
+      .catch((caught: any) => {
+        if (!cancelled) setError(caught.message);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [projectId, project?.ownerId, account.id, account.isAdmin]);
 
   const updateNode = (id: string, patch: Partial<GraphNode>): void => {
     setGraph((current) => ({
@@ -356,6 +384,50 @@ function ProjectPage({ account, projectId }: { account: Account; projectId: stri
     }
   };
 
+  const refreshCredentials = async (): Promise<void> => {
+    setCredentials(await api.credentials(projectId));
+  };
+
+  const saveCredential = async (): Promise<void> => {
+    const provider = credentialProvider.trim();
+    const secret = credentialSecret.trim();
+    if (!provider || !secret) {
+      setError('请填写模型提供方与凭据内容');
+      return;
+    }
+    setBusy(true);
+    setError('');
+    setMessage('');
+    try {
+      const format = secret.startsWith('{') ? 'auth_json' : 'api_key';
+      await api.saveCredential(projectId, provider, secret, format);
+      await refreshCredentials();
+      setCredentialProvider('');
+      setCredentialSecret('');
+      setMessage(`已保存 ${provider} 的模型凭据`);
+    } catch (caught: any) {
+      setError(caught.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const deleteCredential = async (provider: string): Promise<void> => {
+    if (!window.confirm(`删除 ${provider} 的模型凭据？`)) return;
+    setBusy(true);
+    setError('');
+    setMessage('');
+    try {
+      await api.deleteCredential(projectId, provider);
+      await refreshCredentials();
+      setMessage(`已删除 ${provider} 的模型凭据`);
+    } catch (caught: any) {
+      setError(caught.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <section>
       <div className="section-head">
@@ -437,6 +509,73 @@ function ProjectPage({ account, projectId }: { account: Account; projectId: stri
           )}
         </div>
       </div>
+
+      {isOwner && (
+        <div className="card" style={{ marginTop: 14 }}>
+          <div className="section-head">
+            <div>
+              <h3>模型凭据</h3>
+              <p className="muted">
+                按模型提供方保存密钥材料。保存后只能看到配置状态与更新人，无法读回明文。
+              </p>
+            </div>
+          </div>
+
+          <div className="list">
+            {credentials.map((credential) => (
+              <div className="list-row" key={credential.provider}>
+                <span>
+                  {credential.provider} <span className="badge">已配置</span>
+                </span>
+                <span className="muted">
+                  {new Date(credential.updatedAt).toLocaleString()} ·{' '}
+                  {credential.updatedBy.displayName}
+                </span>
+                <button
+                  className="ghost danger"
+                  onClick={() => deleteCredential(credential.provider)}
+                  disabled={busy}
+                >
+                  删除
+                </button>
+              </div>
+            ))}
+            {!credentials.length && <p className="muted">尚未配置模型凭据。</p>}
+          </div>
+
+          <div className="form" style={{ maxWidth: 'none' }}>
+            <label>
+              模型提供方
+              <input
+                value={credentialProvider}
+                onChange={(event) => setCredentialProvider(event.target.value)}
+                placeholder="deepseek"
+              />
+              {typedProviderConfigured !== null && (
+                <span className="hint">
+                  {typedProviderConfigured
+                    ? '此提供方已配置，保存将替换原凭据。'
+                    : '此提供方未配置。'}
+                </span>
+              )}
+            </label>
+            <label>
+              凭据内容
+              <textarea
+                value={credentialSecret}
+                onChange={(event) => setCredentialSecret(event.target.value)}
+                placeholder="粘贴 API key 原文，或完整的 auth.json 对象"
+              />
+            </label>
+            <p className="hint">以 {'{'} 开头的内容按 auth.json 校验。</p>
+            <div className="actions">
+              <button className="primary" onClick={saveCredential} disabled={busy}>
+                保存凭据
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </section>
   );
 }

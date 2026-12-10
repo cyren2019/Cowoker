@@ -23,6 +23,7 @@ services:
     environment:
       DATABASE_URL: postgres://cowoker:${POSTGRES_PASSWORD:?请在 infra/.env 中设置 POSTGRES_PASSWORD}@postgres:5432/cowoker
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:?请在 infra/.env 中设置 ADMIN_PASSWORD}
+      COWOKER_SECRET_KEY: ${COWOKER_SECRET_KEY:?请在 infra/.env 中设置 COWOKER_SECRET_KEY}
       COOKIE_SECURE: ${COOKIE_SECURE:-false}
       AGENT_RUNTIME: ${AGENT_RUNTIME:-container}
       HARNESS_IMAGE: ${HARNESS_IMAGE:-cowoker/harness-pi:1.9.0}

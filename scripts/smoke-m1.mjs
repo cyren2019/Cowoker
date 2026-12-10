@@ -67,6 +67,55 @@ async function main() {
   const projectId = project.data?.id;
   check(Boolean(projectId), '项目 id 返回');
 
+  const savedCredential = await request(
+    'PUT',
+    `/projects/${projectId}/credentials/deepseek`,
+    { secret: 'sk-smoke-secret', format: 'api_key' },
+  );
+  check(savedCredential.status === 200, `保存模型凭据 (${savedCredential.status})`);
+  check(
+    savedCredential.data?.provider === 'deepseek' && savedCredential.data?.configured === true,
+    '凭据返回配置状态',
+  );
+  check(
+    !JSON.stringify(savedCredential.data).includes('sk-smoke-secret'),
+    '保存响应不含明文',
+  );
+
+  const credentialList = await request('GET', `/projects/${projectId}/credentials`);
+  check(
+    Array.isArray(credentialList.data) &&
+      credentialList.data.some((item) => item.provider === 'deepseek'),
+    '凭据列表包含 provider',
+  );
+  check(
+    !JSON.stringify(credentialList.data).includes('sk-smoke-secret'),
+    '凭据列表不含明文',
+  );
+  check(
+    Array.isArray(credentialList.data) &&
+      credentialList.data.every((item) => !('secret' in item) && !('ciphertext' in item)),
+    '凭据只返回元数据',
+  );
+
+  const badProvider = await request(
+    'PUT',
+    `/projects/${projectId}/credentials/Bad Provider`,
+    { secret: 'x' },
+  );
+  check(badProvider.status === 400, '非法 provider 被拒绝 (400)');
+
+  const removedCredential = await request(
+    'DELETE',
+    `/projects/${projectId}/credentials/deepseek`,
+  );
+  check(removedCredential.status === 200, '删除模型凭据 (200)');
+  const emptyCredentials = await request('GET', `/projects/${projectId}/credentials`);
+  check(
+    Array.isArray(emptyCredentials.data) && emptyCredentials.data.length === 0,
+    '凭据删除后列表为空',
+  );
+
   const graph = {
     nodes: [
       { id: 'draft', type: 'agent', name: '初稿', deps: [], position: { x: 0, y: 0 } },

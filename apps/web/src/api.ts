@@ -1,5 +1,6 @@
 import type {
   Account,
+  CredentialSummary,
   FileEntry,
   Graph,
   Project,
@@ -56,6 +57,23 @@ export const api = {
     request<Project>(`/projects/${projectId}/members`, {
       method: 'POST',
       body: JSON.stringify({ username }),
+    }),
+
+  credentials: (projectId: string) =>
+    request<CredentialSummary[]>(`/projects/${projectId}/credentials`),
+  saveCredential: (
+    projectId: string,
+    provider: string,
+    secret: string,
+    format: 'api_key' | 'auth_json',
+  ) =>
+    request<CredentialSummary>(`/projects/${projectId}/credentials/${provider}`, {
+      method: 'PUT',
+      body: JSON.stringify({ secret, format }),
+    }),
+  deleteCredential: (projectId: string, provider: string) =>
+    request<{ ok: true }>(`/projects/${projectId}/credentials/${provider}`, {
+      method: 'DELETE',
     }),
 
   roleCards: () => request<RoleCard[]>('/role-cards'),
