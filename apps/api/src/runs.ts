@@ -16,11 +16,19 @@ import {
   Req,
 } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, writeFileSync } from 'node:fs';
-import path from 'node:path';
+import { mkdirSync } from 'node:fs';
 import { Pool } from 'pg';
+import {
+  AgentNodeExecutor,
+  resolveAgentRuntimeMode,
+  type AgentExecution,
+  type AgentRuntime,
+} from './agent-runtime';
 import { AuditService } from './audit';
+import { recordAuditSafely } from './audit-sink';
 import type { Account } from './auth';
+import { stopHarnessContainersForNode } from './container-cleanup';
+import type { ContainerRunner } from './container-runner';
 import { PG_POOL } from './db';
 import {
   applyEvent,
@@ -29,14 +37,17 @@ import {
   type RunEvent,
   type RunState,
 } from './engine';
+import { errorMessage } from './errors';
+import { nodeDirectory } from './paths';
 import {
-  DATA_DIR,
   ProjectService,
   ProjectsModule,
   validateGraph,
   type Graph,
   type GraphNode,
 } from './projects';
+import { AGENT_RUNTIME, CONTAINER_RUNNER } from './runtime.tokens';
+import { RuntimeModule } from './runtime.module';
 
 interface RunRecord {
   id: string;
@@ -467,11 +478,28 @@ export class RunsController {
 export class RunCoordinator implements OnApplicationBootstrap, OnModuleDestroy {
   private timer?: NodeJS.Timeout;
   private readonly inFlight = new Set<string>();
+  private readonly executor: AgentNodeExecutor;
 
   constructor(
     @Inject(PG_POOL) private readonly pool: Pool,
     private readonly runs: RunService,
-  ) {}
+    @Inject(AGENT_RUNTIME) runtime: AgentRuntime,
+    @Inject(CONTAINER_RUNNER) private readonly containerRunner: ContainerRunner,
+    private readonly audit: AuditService,
+  ) {
+    this.executor = new AgentNodeExecutor(
+      runtime,
+      {
+        done: async (runId, nodeId, note) => {
+          await this.runs.appendSystem(runId, { type: 'node.done', nodeId, note });
+        },
+        fail: async (runId, nodeId, error) => {
+          await this.runs.appendSystem(runId, { type: 'node.fail', nodeId, error });
+        },
+      },
+      audit,
+    );
+  }
 
   async onApplicationBootstrap(): Promise<void> {
     await this.recover();
@@ -485,6 +513,7 @@ export class RunCoordinator implements OnApplicationBootstrap, OnModuleDestroy {
   }
 
   private async recover(): Promise<void> {
+    const mode = resolveAgentRuntimeMode();
     const { rows } = await this.pool.query(
       "select id, state from runs where status in ('running','paused')",
     );
@@ -492,6 +521,38 @@ export class RunCoordinator implements OnApplicationBootstrap, OnModuleDestroy {
       const state = row.state as RunState;
       for (const node of Object.values(state.nodes)) {
         if (node.status !== 'running' || node.type !== 'agent') continue;
+
+        if (mode === 'container') {
+          // ADR-0008: confirm the old harness container is gone before the
+          // node is retried, otherwise two containers write the same directory.
+          try {
+            const stopped = await stopHarnessContainersForNode({
+              runner: this.containerRunner,
+              audit: this.audit,
+              runId: row.id,
+              nodeId: node.id,
+            });
+            if (stopped.failed.length) {
+              console.error(
+                `[coordinator] 旧容器未删除，暂不重排节点 ${node.id}：` +
+                  stopped.failed.map((item) => item.error).join('；'),
+              );
+              continue;
+            }
+          } catch (error) {
+            const message = errorMessage(error);
+            console.error(`[coordinator] 无法停止旧容器，暂不重排节点 ${node.id}：${message}`);
+            await recordAuditSafely(
+              this.audit,
+              'container.cleanup.skipped',
+              `${row.id}/${node.id}`,
+              { error: message },
+              'coordinator',
+            );
+            continue;
+          }
+        }
+
         try {
           await this.runs.appendSystem(row.id, {
             type: 'node.fail',
@@ -521,21 +582,50 @@ export class RunCoordinator implements OnApplicationBootstrap, OnModuleDestroy {
 
         this.inFlight.add(key);
         const graphNode = (run.pipeline.nodes as GraphNode[]).find((item) => item.id === node.id);
-        this.execute(run.id, run.project_id, node.id, graphNode?.name ?? node.id)
+        const execution = this.executionFor(run, node.id, graphNode?.name ?? node.id);
+        this.execute(execution)
           .catch((error) => console.error('[coordinator] execute:', error))
           .finally(() => this.inFlight.delete(key));
       }
     }
   }
 
-  private async execute(
-    runId: string,
-    projectId: string,
+  private executionFor(run: RunRecord, nodeId: string, nodeName: string): AgentExecution {
+    const node = run.state.nodes[nodeId];
+    return {
+      runId: run.id,
+      projectId: run.project_id,
+      nodeId,
+      nodeName,
+      round: node.round,
+      attempt: node.attempt + 1,
+      nodeDir: nodeDirectory(run.project_id, nodeId),
+      upstream: this.upstreamDirectories(run, nodeId),
+    };
+  }
+
+  /** Ancestor node directories are mounted read-only for the harness. */
+  private upstreamDirectories(
+    run: RunRecord,
     nodeId: string,
-    nodeName: string,
-  ): Promise<void> {
+  ): Array<{ nodeId: string; dir: string }> {
+    const seen = new Set<string>();
+    const stack = [...(run.state.nodes[nodeId]?.deps ?? [])];
+    while (stack.length) {
+      const current = stack.pop()!;
+      if (seen.has(current)) continue;
+      seen.add(current);
+      stack.push(...(run.state.nodes[current]?.deps ?? []));
+    }
+    return [...seen].map((id) => ({
+      nodeId: id,
+      dir: nodeDirectory(run.project_id, id),
+    }));
+  }
+
+  private async execute(execution: AgentExecution): Promise<void> {
     try {
-      await this.runs.appendSystem(runId, { type: 'node.start', nodeId });
+      await this.runs.appendSystem(execution.runId, { type: 'node.start', nodeId: execution.nodeId });
     } catch (error) {
       // Another worker or a concurrent transition may already own this node.
       console.error('[coordinator] start:', error);
@@ -543,42 +633,28 @@ export class RunCoordinator implements OnApplicationBootstrap, OnModuleDestroy {
     }
 
     try {
-      const dir = path.join(DATA_DIR, 'projects', projectId, 'nodes', nodeId);
-      mkdirSync(dir, { recursive: true });
-      writeFileSync(
-        path.join(dir, 'agent-output.md'),
-        `# ${nodeName}\n\nFake harness output at ${new Date().toISOString()}\n`,
-        'utf8',
-      );
-      const configuredDelay = Number(process.env.FAKE_HARNESS_DELAY_MS ?? 800);
-      const delay =
-        Number.isFinite(configuredDelay) && configuredDelay >= 0 ? configuredDelay : 800;
-      await new Promise((resolve) => setTimeout(resolve, delay));
-      await this.runs.appendSystem(runId, {
-        type: 'node.done',
-        nodeId,
-        note: 'fake harness completed',
-      });
+      mkdirSync(execution.nodeDir, { recursive: true });
+      for (const upstream of execution.upstream) mkdirSync(upstream.dir, { recursive: true });
     } catch (error) {
-      console.error('[coordinator] execute:', error);
+      const message = error instanceof Error ? error.message : 'node directory unavailable';
       try {
-        const current = await this.runs.load(runId);
-        if (current.state.nodes[nodeId]?.status === 'running') {
-          await this.runs.appendSystem(runId, {
-            type: 'node.fail',
-            nodeId,
-            error: error instanceof Error ? error.message : 'execution failed',
-          });
-        }
+        await this.runs.appendSystem(execution.runId, {
+          type: 'node.fail',
+          nodeId: execution.nodeId,
+          error: `节点目录不可用：${message}`,
+        });
       } catch (failure) {
         console.error('[coordinator] fail:', failure);
       }
+      return;
     }
+
+    await this.executor.run(execution);
   }
 }
 
 @Module({
-  imports: [ProjectsModule],
+  imports: [ProjectsModule, RuntimeModule],
   controllers: [RunsController],
   providers: [RunService, RunCoordinator],
   exports: [RunService],

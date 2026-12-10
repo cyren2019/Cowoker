@@ -24,11 +24,18 @@ services:
       DATABASE_URL: postgres://cowoker:${POSTGRES_PASSWORD:?请在 infra/.env 中设置 POSTGRES_PASSWORD}@postgres:5432/cowoker
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:?请在 infra/.env 中设置 ADMIN_PASSWORD}
       COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      AGENT_RUNTIME: ${AGENT_RUNTIME:-container}
+      HARNESS_IMAGE: ${HARNESS_IMAGE:-cowoker/harness-pi:1.9.0}
+      HARNESS_STOP_GRACE_SECONDS: ${HARNESS_STOP_GRACE_SECONDS:-10}
+      # container 运行时必须指向数据卷在 Docker 宿主机上的真实路径；fake 模式留空即可。
+      DATA_HOST_DIR: ${DATA_HOST_DIR:-}
       FAKE_HARNESS_DELAY_MS: ${FAKE_HARNESS_DELAY_MS:-800}
       DATA_DIR: /data
       PORT: 3001
     volumes:
       - cowoker-data:/data
+      # ContainerRunner 通过 Docker socket 管理 harness / 工作区容器。
+      - /var/run/docker.sock:/var/run/docker.sock
     depends_on:
       postgres:
         condition: service_healthy

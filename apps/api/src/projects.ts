@@ -16,13 +16,11 @@ import {
 } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
-import path from 'node:path';
 import { Pool } from 'pg';
 import { AuditService } from './audit';
 import type { Account } from './auth';
 import { PG_POOL } from './db';
-
-export const DATA_DIR = process.env.DATA_DIR ?? path.join(process.cwd(), 'data');
+import { nodeDirectory, projectDirectory } from './paths';
 
 export interface GraphNode {
   id: string;
@@ -157,7 +155,7 @@ export class ProjectService {
       'insert into project_members (project_id, account_id, role) values ($1,$2,$3)',
       [id, account.id, 'owner'],
     );
-    mkdirSync(path.join(DATA_DIR, 'projects', id), { recursive: true });
+    mkdirSync(projectDirectory(id), { recursive: true });
     await this.audit.record(account, 'project.create', id, { name });
     return this.detail(account, id);
   }
@@ -225,7 +223,7 @@ export class ProjectService {
     ]);
     await this.pool.query('delete from project_nodes where project_id = $1', [projectId]);
     for (const node of graph.nodes) {
-      const dir = path.join(DATA_DIR, 'projects', projectId, 'nodes', node.id);
+      const dir = nodeDirectory(projectId, node.id);
       mkdirSync(dir, { recursive: true });
       await this.pool.query(
         'insert into project_nodes (project_id, node_id, type, name, dir) values ($1,$2,$3,$4,$5)',

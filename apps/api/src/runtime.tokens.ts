@@ -1,0 +1,2 @@
+export const CONTAINER_RUNNER = 'CONTAINER_RUNNER';
+export const AGENT_RUNTIME = 'AGENT_RUNTIME';
