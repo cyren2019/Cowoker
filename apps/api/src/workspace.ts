@@ -35,6 +35,7 @@ import { nodeDirectory, projectSharedDirectory } from './paths';
 import { ProjectService, ProjectsModule, type Graph } from './projects';
 import { RuntimeModule } from './runtime.module';
 import { WORKSPACE_CONTAINERS } from './runtime.tokens';
+import { SharedDirectoryService, SharedModule } from './shared';
 import type { RunState } from './engine';
 import type {
   WorkspaceContainers,
@@ -89,6 +90,8 @@ export class WorkspaceService {
     @Optional()
     @Inject(WORKSPACE_CONTAINERS)
     private readonly containers?: WorkspaceContainers,
+    @Optional()
+    private readonly shared?: SharedDirectoryService,
   ) {}
 
   private async context(
@@ -109,11 +112,7 @@ export class WorkspaceService {
 
     let role: ProjectRole = 'admin';
     if (!account.isAdmin) {
-      const { rows } = await this.pool.query(
-        'select role from project_members where project_id = $1 and account_id = $2',
-        [projectId, account.id],
-      );
-      role = rows[0]?.role === 'owner' ? 'owner' : 'member';
+      role = (await this.projects.role(account, projectId)) ?? 'member';
     }
 
     const { rows: runRows } = await this.pool.query(
@@ -275,11 +274,32 @@ export class WorkspaceService {
     this.requireRunning(context);
 
     const handle = await this.ensureWorkspace(projectId, nodeId, context);
+    await this.captureBaseline(account, projectId);
     await this.audit.record(account, 'workspace.open', `${projectId}/${nodeId}`, {
       container: handle.container,
       reused: handle.reused,
     });
     return { url: workspaceUrl(projectId, nodeId), container: handle.container };
+  }
+
+  /**
+   * ADR-0007: the shared directory baseline belongs to the member, so their
+   * submit can list files that changed while they were working. A failed scan
+   * must not block the workspace.
+   */
+  private async captureBaseline(account: Account, projectId: string): Promise<void> {
+    if (!this.shared) return;
+    try {
+      await this.shared.recordBaseline(account, projectId);
+    } catch (error) {
+      await recordAuditSafely(
+        this.audit,
+        'shared.baseline.skipped',
+        projectId,
+        { error: errorMessage(error) },
+        'shared',
+      );
+    }
   }
 
   /**
@@ -343,6 +363,7 @@ export class WorkspaceService {
     // ADR-0006 has the first workspace request bring the container up.
     const handle = await this.ensureWorkspace(projectId, nodeId, context);
     if (!handle.reused) {
+      await this.captureBaseline(account, projectId);
       await this.audit.record(account, 'workspace.open', `${projectId}/${nodeId}`, {
         container: handle.container,
         reused: false,
@@ -596,7 +617,7 @@ function positiveInt(value: string | undefined, fallback: number): number {
 }
 
 @Module({
-  imports: [ProjectsModule, RuntimeModule],
+  imports: [ProjectsModule, RuntimeModule, SharedModule],
   controllers: [WorkspaceController, WorkspaceAuthController],
   providers: [WorkspaceService, WorkspaceLifecycle],
 })

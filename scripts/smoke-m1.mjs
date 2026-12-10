@@ -67,6 +67,22 @@ async function main() {
   const projectId = project.data?.id;
   check(Boolean(projectId), '项目 id 返回');
 
+  const sharedFiles = await request('GET', `/projects/${projectId}/shared/files`);
+  check(
+    sharedFiles.status === 200 && Array.isArray(sharedFiles.data?.files),
+    '项目创建时共享目录存在且可读',
+  );
+  const sharedChanges = await request('GET', `/projects/${projectId}/shared/changes`);
+  check(
+    sharedChanges.status === 200 && sharedChanges.data?.hasBaseline === false,
+    '未打开工作区时共享目录没有基线',
+  );
+  const sharedWrite = await request('PUT', `/projects/${projectId}/shared/file`, {
+    path: 'smoke.md',
+    content: 'admin cannot write\n',
+  });
+  check(sharedWrite.status === 403, '管理员对共享目录只读 (403)');
+
   const savedCredential = await request(
     'PUT',
     `/projects/${projectId}/credentials/deepseek`,

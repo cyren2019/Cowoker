@@ -20,7 +20,7 @@ import { Pool } from 'pg';
 import { AuditService } from './audit';
 import type { Account } from './auth';
 import { PG_POOL } from './db';
-import { nodeDirectory, projectDirectory } from './paths';
+import { nodeDirectory, projectDirectory, projectSharedDirectory } from './paths';
 
 export interface GraphNode {
   id: string;
@@ -125,6 +125,16 @@ export class ProjectService {
     return project;
   }
 
+  /** Project role (项目角色) of a member; null for non-members and admins. */
+  async role(account: Account, projectId: string): Promise<'owner' | 'member' | null> {
+    if (account.isAdmin) return null;
+    const { rows } = await this.pool.query(
+      'select role from project_members where project_id = $1 and account_id = $2',
+      [projectId, account.id],
+    );
+    return rows[0]?.role === 'owner' ? 'owner' : rows[0] ? 'member' : null;
+  }
+
   async list(account: Account): Promise<any[]> {
     const { rows } = await this.pool.query(
       `select p.id, p.name, p.description, p.owner_id, p.status, p.created_at,
@@ -156,6 +166,7 @@ export class ProjectService {
       [id, account.id, 'owner'],
     );
     mkdirSync(projectDirectory(id), { recursive: true });
+    mkdirSync(projectSharedDirectory(id), { recursive: true });
     await this.audit.record(account, 'project.create', id, { name });
     return this.detail(account, id);
   }

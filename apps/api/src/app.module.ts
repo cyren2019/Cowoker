@@ -8,6 +8,7 @@ import { HealthController } from './health';
 import { ProjectsModule } from './projects';
 import { RoleCardsModule } from './role-cards';
 import { RunsModule } from './runs';
+import { SharedModule } from './shared';
 import { WorkspaceModule } from './workspace';
 
 @Module({
@@ -18,6 +19,7 @@ import { WorkspaceModule } from './workspace';
     ProjectsModule,
     ProjectCredentialsModule,
     RoleCardsModule,
+    SharedModule,
     RunsModule,
     WorkspaceModule,
   ],

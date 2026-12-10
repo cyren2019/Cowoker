@@ -2,7 +2,7 @@
 
 ## Map
 
-- `apps/api` — NestJS API 与运行协调器；运行/节点状态机在 `src/engine.ts`，智能体执行在 `src/agent-runtime.ts`，节点 code-server 生命周期在 `src/workspace-runtime.ts`。
+- `apps/api` — NestJS API 与运行协调器；运行/节点状态机在 `src/engine.ts`，智能体执行在 `src/agent-runtime.ts`，节点 code-server 生命周期在 `src/workspace-runtime.ts`，项目共享目录与冲突基线在 `src/shared.ts`。
 - `apps/web` — React + Vite 前端（流水线画布、节点面板）。
 - `infra/harness` — 容器内的 pi ACP 会话运行器，经 `/control` 交换结果（[ADR-0013](docs/adr/0013-in-container-pi-session-over-control-mounts.md)）。
 - `scripts/` — smoke 与开发辅助脚本。

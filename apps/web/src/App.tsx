@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
-import { api } from './api';
+import { api, ApiError } from './api';
 import { PipelineCanvas } from './PipelineCanvas';
 import type {
   Account,
@@ -13,6 +13,7 @@ import type {
   Project,
   RoleCard,
   Run,
+  SharedChanges,
 } from './types';
 
 type Route =
@@ -35,6 +36,33 @@ function parseHash(): Route {
 
 function go(path: string): void {
   window.location.hash = path;
+}
+
+/**
+ * A submit may be refused once with the shared-directory files that changed
+ * since the member opened the workspace. Show them, then retry on confirm.
+ */
+async function submitWithSharedConfirmation(
+  runId: string,
+  nodeId: string,
+  note: string,
+): Promise<{ state: any }> {
+  try {
+    return await api.submitNode(runId, nodeId, note);
+  } catch (caught) {
+    if (caught instanceof ApiError && caught.status === 409) {
+      const files = Array.isArray(caught.body?.files)
+        ? (caught.body.files as string[])
+        : [];
+      if (files.length) {
+        const confirmed = window.confirm(
+          `共享目录自你打开后已变化：\n${files.join('\n')}\n\n确认后继续提交？`,
+        );
+        if (confirmed) return api.submitNode(runId, nodeId, note, true);
+      }
+    }
+    throw caught;
+  }
 }
 
 function useHashRoute(): Route {
@@ -367,7 +395,7 @@ function ProjectPage({ account, projectId }: { account: Account; projectId: stri
     const note = window.prompt('提交说明（可选）', '');
     if (note === null) return;
     try {
-      const result = await api.submitNode(run.id, nodeId, note);
+      const result = await submitWithSharedConfirmation(run.id, nodeId, note);
       setRun({ ...run, state: result.state, status: result.state.status });
     } catch (caught: any) {
       setError(caught.message);
@@ -868,7 +896,7 @@ function WorkspacePage({
     const note = window.prompt('提交说明', '');
     if (note === null) return;
     try {
-      await api.submitNode(run.id, nodeId, note);
+      await submitWithSharedConfirmation(run.id, nodeId, note);
       setIdeUrl('');
       go(`#/projects/${projectId}`);
     } catch (caught: any) {
@@ -962,7 +990,156 @@ function WorkspacePage({
           <iframe className="workspace-ide" src={ideUrl} title="节点工作区" />
         </div>
       )}
+      <SharedDirectoryPanel account={account} projectId={projectId} />
     </section>
+  );
+}
+
+/** Project shared directory: members edit text here; admins get read-only. */
+function SharedDirectoryPanel({
+  account,
+  projectId,
+}: {
+  account: Account;
+  projectId: string;
+}) {
+  const [files, setFiles] = useState<FileEntry[]>([]);
+  const [changes, setChanges] = useState<SharedChanges | null>(null);
+  const [selected, setSelected] = useState('');
+  const [content, setContent] = useState('');
+  const [fileReady, setFileReady] = useState(false);
+  const [newPath, setNewPath] = useState('');
+  const [error, setError] = useState('');
+  const [message, setMessage] = useState('');
+  const readToken = useRef(0);
+
+  const refresh = async (): Promise<void> => {
+    try {
+      const [list, changed] = await Promise.all([
+        api.sharedFiles(projectId),
+        api.sharedChanges(projectId),
+      ]);
+      setFiles(list.files);
+      setChanges(changed);
+    } catch (caught: any) {
+      setError(caught.message);
+    }
+  };
+
+  useEffect(() => {
+    refresh();
+  }, [projectId]);
+
+  const open = async (filePath: string): Promise<void> => {
+    const token = readToken.current + 1;
+    readToken.current = token;
+    setSelected(filePath);
+    setContent('');
+    setFileReady(false);
+    setError('');
+    setMessage('');
+    try {
+      const file = await api.readSharedFile(projectId, filePath);
+      if (readToken.current !== token) return;
+      setContent(file.content);
+      setFileReady(true);
+    } catch (caught: any) {
+      if (readToken.current !== token) return;
+      setError(caught.message);
+    }
+  };
+
+  const save = async (): Promise<void> => {
+    if (!selected || !fileReady) return;
+    try {
+      await api.writeSharedFile(projectId, selected, content);
+      setMessage('已保存');
+      await refresh();
+    } catch (caught: any) {
+      setError(caught.message);
+    }
+  };
+
+  const create = (): void => {
+    const filePath = newPath.trim();
+    if (!filePath) return;
+    setSelected(filePath);
+    setContent('');
+    setFileReady(true);
+    setNewPath('');
+    setError('');
+    setMessage('');
+  };
+
+  const readOnly = account.isAdmin;
+
+  return (
+    <div className="card shared-panel">
+      <div className="section-head">
+        <div>
+          <h3>项目共享目录</h3>
+          <p className="hint">
+            成员可读写；智能体节点只读；提交时平台会列出“自你打开工作区后已变化”的文件。
+          </p>
+        </div>
+        <button className="ghost" onClick={refresh}>刷新</button>
+      </div>
+      {error && <div className="error">{error}</div>}
+      {message && <div className="notice">{message}</div>}
+      {changes?.files.length ? (
+        <div className="notice">
+          自你打开工作区后已变化：{changes.files.join('、')}
+        </div>
+      ) : null}
+      {changes && !changes.hasBaseline && (
+        <p className="hint">打开一次工作区后，平台会记录你的共享目录基线。</p>
+      )}
+      <div className="workspace">
+        <aside className="file-list">
+          {files.map((file) => (
+            <button
+              key={file.path}
+              className={`file ${selected === file.path ? 'active' : ''}`}
+              onClick={() => open(file.path)}
+            >
+              {file.path}
+            </button>
+          ))}
+          {!files.length && <p className="muted">共享目录还没有文件。</p>}
+          {!readOnly && (
+            <div className="inline-form">
+              <input
+                placeholder="新文件路径"
+                value={newPath}
+                onChange={(event) => setNewPath(event.target.value)}
+              />
+              <button className="ghost" onClick={create}>新建</button>
+            </div>
+          )}
+        </aside>
+        <main className="editor">
+          {selected ? (
+            <>
+              <div className="section-head">
+                <strong>{selected}</strong>
+                {!readOnly && (
+                  <button className="primary" onClick={save} disabled={!fileReady}>保存</button>
+                )}
+              </div>
+              <textarea
+                value={content}
+                onChange={(event) => setContent(event.target.value)}
+                readOnly={readOnly}
+                spellCheck={false}
+              />
+              {readOnly && <p className="hint">管理员对共享目录只读。</p>}
+            </>
+          ) : (
+            <p className="muted">选择或新建一个共享文件开始编辑。</p>
+          )}
+        </main>
+      </div>
+    </div>
   );
 }
 

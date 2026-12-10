@@ -1,3 +1,4 @@
+import { ConflictException } from '@nestjs/common';
 import { describe, expect, it, vi } from 'vitest';
 import { applyEvent, createRun } from './engine';
 import { RunService } from './runs';
@@ -34,7 +35,14 @@ function runRecord(status: 'running' | 'paused' = 'running') {
   };
 }
 
-function setup(initial = runRecord()) {
+function setup(
+  initial = runRecord(),
+  changes: { hasBaseline: boolean; files: string[]; capturedAt: string | null } = {
+    hasBaseline: true,
+    files: [],
+    capturedAt: '2026-12-10T00:00:00.000Z',
+  },
+) {
   let current = initial;
   const client = {
     query: vi.fn(async (sql: string, values?: unknown[]) => {
@@ -73,14 +81,20 @@ function setup(initial = runRecord()) {
     list: vi.fn(),
   } satisfies WorkspaceContainers;
 
+  const shared = {
+    changes: vi.fn(async () => changes),
+    recordBaseline: vi.fn(async () => ({ files: 0, capturedAt: '' })),
+  };
+
   const service = new RunService(
     pool as any,
     projects as any,
     audit as any,
     undefined,
     workspaces as any,
+    shared as any,
   );
-  return { service, workspaces, audit, client };
+  return { service, workspaces, audit, client, shared };
 }
 
 describe('human submit stops the workspace container', () => {
@@ -116,6 +130,82 @@ describe('human submit stops the workspace container', () => {
 
     await expect(service.humanAction(account, 'run-1', 'H', 'submit')).rejects.toThrow();
     expect(workspaces.stop).not.toHaveBeenCalled();
+  });
+});
+
+describe('human submit checks the shared directory baseline', () => {
+  const changed = {
+    hasBaseline: true,
+    files: ['spec.md'],
+    capturedAt: '2026-12-10T00:00:00.000Z',
+  };
+
+  it('asks for confirmation instead of submitting when the shared directory changed', async () => {
+    const { service, workspaces, audit } = setup(runRecord(), changed);
+
+    const error = await service
+      .humanAction(account, 'run-1', 'H', 'submit', 'done')
+      .catch((caught) => caught);
+
+    expect(error).toBeInstanceOf(ConflictException);
+    expect(error.getResponse()).toMatchObject({ files: ['spec.md'] });
+    expect(workspaces.stop).not.toHaveBeenCalled();
+    expect(audit.record).not.toHaveBeenCalledWith(
+      account,
+      'shared.conflict.confirmed',
+      expect.anything(),
+      expect.anything(),
+    );
+  });
+
+  it('submits and audits the confirmation once the member acknowledges the changes', async () => {
+    const { service, workspaces, audit } = setup(runRecord(), changed);
+
+    const result = await service.humanAction(account, 'run-1', 'H', 'submit', 'done', {
+      confirmSharedChanges: true,
+    });
+
+    expect(result.state.nodes.H.status).toBe('done');
+    expect(audit.record).toHaveBeenCalledWith(
+      account,
+      'shared.conflict.confirmed',
+      'p1/H',
+      expect.objectContaining({ files: ['spec.md'] }),
+    );
+    expect(workspaces.stop).toHaveBeenCalledWith('p1', 'H', 'submitted');
+  });
+
+  it('does not ask for confirmation when the shared directory is unchanged', async () => {
+    const { service, audit } = setup(runRecord(), {
+      hasBaseline: true,
+      files: [],
+      capturedAt: '2026-12-10T00:00:00.000Z',
+    });
+
+    const result = await service.humanAction(account, 'run-1', 'H', 'submit', 'done');
+
+    expect(result.state.nodes.H.status).toBe('done');
+    expect(audit.record).not.toHaveBeenCalledWith(
+      account,
+      'shared.conflict.confirmed',
+      expect.anything(),
+      expect.anything(),
+    );
+  });
+
+  it('lets the submit through when the scan cannot run', async () => {
+    const { service, shared, audit } = setup(runRecord(), changed);
+    shared.changes.mockRejectedValueOnce(new Error('共享目录文件数超过扫描上限（2000）'));
+
+    const result = await service.humanAction(account, 'run-1', 'H', 'submit', 'done');
+
+    expect(result.state.nodes.H.status).toBe('done');
+    expect(audit.record).toHaveBeenCalledWith(
+      null,
+      'shared.scan.skipped',
+      'p1/H',
+      expect.objectContaining({ error: expect.stringContaining('扫描上限') }),
+    );
   });
 });
 

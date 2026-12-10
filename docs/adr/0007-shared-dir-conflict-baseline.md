@@ -13,3 +13,11 @@
 - 成员自己的改动也会出现在冲突列表里，因为直挂盘无法区分写入者。
 - 冲突提示是建议性的，覆盖仍可能发生；要严格锁需要文件服务。
 - 提交时的扫描成本随共享目录大小增长，需要文件数与体积上限。
+
+## 实现补充（M1，#6）
+
+- 共享目录在项目创建时建立（`data/projects/{projectId}/shared/`）；工作区 code-server 读写挂载，harness 容器只读挂载。
+- 平台文本入口 `GET/PUT /api/projects/{projectId}/shared/file`：项目成员（含负责人）可写，管理员只读；写入写 `shared.write` 审计，并推进写入者自己的基线，因此平台写入不会出现在该成员的冲突列表里；若成员还没有基线，首次平台写入会先建立基线。
+- 基线按（项目，成员）保存在 `data/projects/{projectId}/.cowoker/shared-baselines/{accountId}.json`，内容为相对路径到 SHA-256 的映射（大文件分块读取后取哈希）；工作区打开（含刷新后由 `auth_request` 重新拉起容器）时记录，写入 `shared.baseline.capture` 审计；记录失败写 `shared.baseline.skipped` 审计且不阻止打开。
+- 人工节点提交时扫描比对：有变化且未确认则返回 409（`files` 列出新增/修改/删除的文件），客户端确认后带 `confirmSharedChanges: true` 重试；确认写 `shared.conflict.confirmed` 审计。
+- 扫描忽略任意层级的 `.cowoker/`、跳过符号链接；文件数上限 2000、目录深度上限 8，超过上限时只写 `shared.scan.skipped` 审计并放行提交，不阻止提交。

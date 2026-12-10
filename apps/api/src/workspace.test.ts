@@ -94,6 +94,16 @@ function containers(): WorkspaceContainers & {
   } as any;
 }
 
+function shared(): {
+  recordBaseline: ReturnType<typeof vi.fn>;
+  changes: ReturnType<typeof vi.fn>;
+} {
+  return {
+    recordBaseline: vi.fn(async () => ({ files: 0, capturedAt: '2026-12-10T00:00:00.000Z' })),
+    changes: vi.fn(async () => ({ baseline: false, files: [], capturedAt: null })),
+  };
+}
+
 const roots: string[] = [];
 
 afterEach(() => {
@@ -121,11 +131,21 @@ function setup(
     status: options.projectStatus ?? 'active',
     draft_graph: options.graph ?? graph,
   };
-  const projects = { access: vi.fn(async () => project) };
+  const projects = {
+    access: vi.fn(async () => project),
+    role: vi.fn(async () => pool.role),
+  };
   const audit = { record: vi.fn(async () => {}) };
   const manager = containers();
-  const service = new WorkspaceService(pool as any, projects as any, audit as any, manager);
-  return { root, pool, project, projects, audit, manager, service };
+  const sharedService = shared();
+  const service = new WorkspaceService(
+    pool as any,
+    projects as any,
+    audit as any,
+    manager,
+    sharedService as any,
+  );
+  return { root, pool, project, projects, audit, manager, sharedService, service };
 }
 
 describe('parseWorkspaceUri', () => {
@@ -203,6 +223,48 @@ describe('WorkspaceService.open', () => {
     const { service } = setup({ nodeType: 'agent' });
 
     await expect(service.open(assignee, 'p1', 'h')).rejects.toThrow(/人工节点/);
+  });
+});
+
+describe('WorkspaceService shared baseline', () => {
+  it('records the shared directory baseline when the assignee opens the workspace', async () => {
+    const { service, sharedService } = setup();
+
+    await service.open(assignee, 'p1', 'h');
+
+    expect(sharedService.recordBaseline).toHaveBeenCalledWith(assignee, 'p1');
+  });
+
+  it('records the baseline when the first auth request starts the container again', async () => {
+    const { service, manager, sharedService } = setup();
+    manager.touch.mockResolvedValueOnce(null);
+
+    await service.authorizeContainer(assignee, 'p1', 'h');
+
+    expect(sharedService.recordBaseline).toHaveBeenCalledWith(assignee, 'p1');
+  });
+
+  it('does not reset the baseline on later auth requests for a running container', async () => {
+    const { service, sharedService } = setup();
+
+    await service.authorizeContainer(assignee, 'p1', 'h');
+
+    expect(sharedService.recordBaseline).not.toHaveBeenCalled();
+  });
+
+  it('keeps the workspace open when baseline capture fails', async () => {
+    const { service, sharedService, audit } = setup();
+    sharedService.recordBaseline.mockRejectedValueOnce(new Error('共享目录扫描失败'));
+
+    await expect(service.open(assignee, 'p1', 'h')).resolves.toMatchObject({
+      url: '/workspace/p1/h/',
+    });
+    expect(audit.record).toHaveBeenCalledWith(
+      null,
+      'shared.baseline.skipped',
+      'p1',
+      expect.objectContaining({ error: '共享目录扫描失败' }),
+    );
   });
 });
 

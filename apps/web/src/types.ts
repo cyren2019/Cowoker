@@ -122,3 +122,10 @@ export interface FileEntry {
   path: string;
   size: number;
 }
+
+/** Files changed in the project shared directory since this member opened a workspace. */
+export interface SharedChanges {
+  hasBaseline: boolean;
+  files: string[];
+  capturedAt: string | null;
+}

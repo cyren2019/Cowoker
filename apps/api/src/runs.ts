@@ -58,6 +58,12 @@ import {
 } from './projects';
 import { AGENT_RUNTIME, CONTAINER_RUNNER, WORKSPACE_CONTAINERS } from './runtime.tokens';
 import { RuntimeModule } from './runtime.module';
+import {
+  NO_SHARED_CHANGES,
+  SharedDirectoryService,
+  SharedModule,
+  type SharedChanges,
+} from './shared';
 import type { WorkspaceContainers, WorkspaceStopReason } from './workspace-runtime';
 
 interface RunRecord {
@@ -90,6 +96,8 @@ export class RunService {
     @Optional()
     @Inject(WORKSPACE_CONTAINERS)
     private readonly workspaces?: WorkspaceContainers,
+    @Optional()
+    private readonly shared?: SharedDirectoryService,
   ) {}
 
   async load(runId: string): Promise<RunRecord> {
@@ -561,6 +569,7 @@ export class RunService {
     nodeId: string,
     action: 'start' | 'submit',
     note = '',
+    options: { confirmSharedChanges?: boolean } = {},
   ): Promise<{ state: RunState }> {
     const run = await this.load(runId);
     await this.projects.access(account, run.project_id);
@@ -596,7 +605,23 @@ export class RunService {
         await this.stopWorkspace(run.project_id, nodeId, 'submitted');
         return { state };
       }
-      if (state.nodes[nodeId]?.status === 'ready') {
+      const status = state.nodes[nodeId]?.status;
+      if (status !== 'ready' && status !== 'running') {
+        throw new BadRequestException('节点当前不可提交');
+      }
+
+      // ADR-0007: list shared-directory files changed since this member opened
+      // a workspace and let them confirm; concurrent edits are not an error.
+      const sharedChanges = await this.sharedChangesFor(account, run.project_id, nodeId);
+      if (sharedChanges.files.length && options.confirmSharedChanges !== true) {
+        throw new ConflictException({
+          message: '共享目录自你打开后已变化，请确认后继续提交。',
+          files: sharedChanges.files,
+          baselineCapturedAt: sharedChanges.capturedAt,
+        });
+      }
+
+      if (status === 'ready') {
         state = await this.applyWithRetry(runId, {
           id: randomUUID(),
           type: 'node.start',
@@ -616,11 +641,13 @@ export class RunService {
       } catch (error) {
         const latest = await this.load(runId);
         if (latest.state.nodes[nodeId]?.status === 'done') {
+          await this.recordSharedConfirmation(account, run.project_id, nodeId, sharedChanges.files);
           await this.stopWorkspace(run.project_id, nodeId, 'submitted');
           return { state: latest.state };
         }
         throw error;
       }
+      await this.recordSharedConfirmation(account, run.project_id, nodeId, sharedChanges.files);
     }
 
     await this.audit.record(account, `run.node.${action}`, runId, {
@@ -633,6 +660,39 @@ export class RunService {
       await this.stopWorkspace(run.project_id, nodeId, 'submitted');
     }
     return { state };
+  }
+
+  /** A scan failure is advisory: never block the submit on it. */
+  private async sharedChangesFor(
+    account: Account,
+    projectId: string,
+    nodeId: string,
+  ): Promise<SharedChanges> {
+    if (!this.shared) return NO_SHARED_CHANGES;
+    try {
+      return await this.shared.changes(account, projectId);
+    } catch (error) {
+      await recordAuditSafely(
+        this.audit,
+        'shared.scan.skipped',
+        `${projectId}/${nodeId}`,
+        { error: errorMessage(error) },
+        'shared',
+      );
+      return NO_SHARED_CHANGES;
+    }
+  }
+
+  private async recordSharedConfirmation(
+    account: Account,
+    projectId: string,
+    nodeId: string,
+    files: string[],
+  ): Promise<void> {
+    if (!files.length) return;
+    await this.audit.record(account, 'shared.conflict.confirmed', `${projectId}/${nodeId}`, {
+      files,
+    });
   }
 }
 
@@ -721,9 +781,11 @@ export class RunsController {
     @Req() request: { account: Account },
     @Param('id') id: string,
     @Param('nodeId') nodeId: string,
-    @Body() body: { note?: string },
+    @Body() body: { note?: string; confirmSharedChanges?: boolean },
   ): Promise<{ state: RunState }> {
-    return this.runs.humanAction(request.account, id, nodeId, 'submit', body?.note ?? '');
+    return this.runs.humanAction(request.account, id, nodeId, 'submit', body?.note ?? '', {
+      confirmSharedChanges: body?.confirmSharedChanges === true,
+    });
   }
 }
 
@@ -1015,7 +1077,7 @@ export class RunCoordinator implements OnApplicationBootstrap, OnModuleDestroy {
 }
 
 @Module({
-  imports: [ProjectsModule, RuntimeModule],
+  imports: [ProjectsModule, RuntimeModule, SharedModule],
   controllers: [RunsController],
   providers: [RunService, RunCoordinator],
   exports: [RunService],

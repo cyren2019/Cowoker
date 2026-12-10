@@ -508,6 +508,25 @@ describe('ContainerAgentRuntime', () => {
     expect(runner.removed).toEqual(['c1']);
   });
 
+  it('mounts the project shared directory read-only for agent nodes', async () => {
+    const runner = new FakeContainerRunner();
+    runner.waitImpl = async (id) => {
+      runner.writeResult(id, { ok: true, stopReason: 'end_turn', sessionId: 'session-1' });
+      return { exitCode: 0 };
+    };
+    const runtime = runtimeWith(runner);
+    const input = execution();
+
+    await runtime.execute(input);
+
+    const shared = (runner.specs[0].mounts ?? []).find((mount) => mount.target === '/shared');
+    expect(shared).toEqual({
+      source: input.projectSharedDir,
+      target: '/shared',
+      readOnly: true,
+    });
+  });
+
   it('does not create placeholder context files when the node has no project config', async () => {
     const runner = new FakeContainerRunner();
     runner.waitImpl = async (id) => {

@@ -6,7 +6,20 @@ import type {
   Project,
   RoleCard,
   Run,
+  SharedChanges,
 } from './types';
+
+/** HTTP failures keep the response body so callers can read conflict details. */
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly body: any,
+  ) {
+    super(message);
+    this.name = 'ApiError';
+  }
+}
 
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   const response = await fetch(`/api${path}`, {
@@ -20,13 +33,18 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
 
   if (!response.ok) {
     let message: string | string[] = response.statusText;
+    let body: any = null;
     try {
-      const body = await response.json();
+      body = await response.json();
       message = body.message ?? message;
     } catch {
       // keep status text
     }
-    throw new Error(Array.isArray(message) ? message.join('，') : String(message));
+    throw new ApiError(
+      Array.isArray(message) ? message.join('，') : String(message),
+      response.status,
+      body,
+    );
   }
 
   if (response.status === 204) return undefined as T;
@@ -86,10 +104,29 @@ export const api = {
   run: (runId: string) => request<Run>(`/runs/${runId}`),
   startNode: (runId: string, nodeId: string) =>
     request<{ state: any }>(`/runs/${runId}/nodes/${nodeId}/start`, { method: 'POST' }),
-  submitNode: (runId: string, nodeId: string, note: string) =>
+  submitNode: (
+    runId: string,
+    nodeId: string,
+    note: string,
+    confirmSharedChanges = false,
+  ) =>
     request<{ state: any }>(`/runs/${runId}/nodes/${nodeId}/submit`, {
       method: 'POST',
-      body: JSON.stringify({ note }),
+      body: JSON.stringify({ note, confirmSharedChanges }),
+    }),
+
+  sharedFiles: (projectId: string) =>
+    request<{ files: FileEntry[] }>(`/projects/${projectId}/shared/files`),
+  sharedChanges: (projectId: string) =>
+    request<SharedChanges>(`/projects/${projectId}/shared/changes`),
+  readSharedFile: (projectId: string, filePath: string) =>
+    request<{ path: string; content: string }>(
+      `/projects/${projectId}/shared/file?path=${encodeURIComponent(filePath)}`,
+    ),
+  writeSharedFile: (projectId: string, filePath: string, content: string) =>
+    request<{ ok: true }>(`/projects/${projectId}/shared/file`, {
+      method: 'PUT',
+      body: JSON.stringify({ path: filePath, content }),
     }),
 
   files: (projectId: string, nodeId: string) =>

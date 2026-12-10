@@ -2,7 +2,7 @@
 
 面向工控研发团队的本地部署协作平台。项目是一条版本化流水线，节点是工作项；人工节点与智能体节点通过节点私有目录中的交付物交接。
 
-当前仓库处于 **M1（骨架与最小闭环）**：登录/会话、项目与成员、流水线画布、角色卡版本、带事件溯源的运行状态机、真实 pi（`1.9.0`）ACP harness 与标签化容器运行时、宽限取消与并发排队、项目级模型凭据、节点工作区文件与 code-server 工作区、会话 transcript 与用量、审计与 Docker Compose 已打通。共享目录冲突检测、暂停/恢复与退回裁决 UI、完整权限矩阵仍在后续迭代（见文末）。
+当前仓库处于 **M1（骨架与最小闭环）**：登录/会话、项目与成员、流水线画布、角色卡版本、带事件溯源的运行状态机、真实 pi（`1.9.0`）ACP harness 与标签化容器运行时、宽限取消与并发排队、项目级模型凭据、节点工作区文件与 code-server 工作区、项目共享目录与提交前冲突确认、会话 transcript 与用量、审计与 Docker Compose 已打通。暂停/恢复与退回裁决 UI、完整权限矩阵仍在后续迭代（见文末）。
 
 - 设计文档：[v1 规格](docs/product/v1-spec.md) · [实施计划](docs/product/v1-implementation-plan.md) · [术语表](GLOSSARY.md)
 - 关键决策：[ADR](docs/adr/)
@@ -81,6 +81,16 @@ docker pull codercom/code-server:4.149.1
 ```
 
 工作区容器加入与 web/nginx 相同的 Docker 网络（compose 固定为 `cowoker`，可用 `WORKSPACE_DOCKER_NETWORK` 覆盖）；从旧版本升级时 `docker compose up -d` 会创建该网络并重建 api/web 容器。Vite 开发入口（`npm run dev:web`）不反代 `/workspace`，打开 IDE 请用 compose 的 web 入口（`http://localhost:8080`）。
+
+## 项目共享目录与冲突基线
+
+每个项目创建时建立 `data/projects/{projectId}/shared/`。成员在工作区里读写，智能体节点只读挂载；平台另有文本入口（ADR-0007，保存后冲突检测，不做文件锁）：
+
+- `GET /api/projects/:projectId/shared/files`、`GET /api/projects/:projectId/shared/file?path=`
+- `PUT /api/projects/:projectId/shared/file`（`{ path, content }`）：项目成员（含负责人）可写并写审计；管理员只读；单文件上限 1 MiB。
+- `GET /api/projects/:projectId/shared/changes`：返回“自你打开工作区后已变化”的文件。
+
+成员打开工作区时记录自己的**共享目录基线**（文件内容指纹；平台写入会同步推进写入者自己的基线，首次平台写入也会建立基线）。提交人工节点时，若共享目录相对基线有变化，`POST /api/runs/:id/nodes/:nodeId/submit` 返回 409 并在 `files` 中列出变化文件；客户端展示后带 `confirmSharedChanges: true` 重试即放行，并写 `shared.conflict.confirmed` 审计。扫描忽略 `.cowoker/`，文件数上限 2000、目录深度上限 8；扫描失败只写审计，不阻止提交。
 
 ## 本地开发
 
@@ -162,11 +172,11 @@ scripts         端到端冒烟脚本
 - 会话 transcript 按会话落盘并聚合工具更新；审计只写一条会话摘要；用量按运行/节点查询（token，可用时含 USD 成本）
 - 人工节点派工校验与承担者提交、节点工作区文件 API、智能体目录只读
 - 每节点 code-server 4.149.1：承担者打开即启动、`/workspace/{projectId}/{nodeId}/` 同源 nginx 反代（`auth_request` + WebSocket）、节点目录 rw/祖先 ro、闲置 10 分钟回收、全局上限 8、提交即停；负责人/管理员只读文件 API
+- 项目共享目录：创建即建目录、工作区 rw/智能体 ro 挂载、成员平台文本 API 与写审计、打开工作区记基线、提交前列出变化文件并确认（审计），扫描忽略 `.cowoker/`
 - 运行/系统事件审计、容器化部署与健康检查
 
 待续（按实施计划）：
 
-- 共享目录冲突检测（#6）
 - 角色授予、代理角色、完整节点级权限矩阵（M3）
 - 人工/智能体节点的输出 glob 检查（artifactSpecs，#7）
 - 暂停/恢复/取消/退回裁决的 UI、看板、记忆、工具插件

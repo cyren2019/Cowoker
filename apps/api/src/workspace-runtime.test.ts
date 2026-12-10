@@ -178,6 +178,12 @@ describe('DockerWorkspaceContainers.open', () => {
         }),
       ]),
     );
+    // The project shared directory is writable from the member's IDE.
+    const sharedMount = (started.mounts ?? []).find(
+      (mount) => mount.target === WORKSPACE_SHARED_DIR,
+    );
+    expect(sharedMount).toMatchObject({ source: path.join(root, 'shared') });
+    expect(sharedMount?.readOnly).toBeFalsy();
     // The runner never publishes ports; nginx reaches the container by name.
     expect(started).not.toHaveProperty('ports');
     expect(existsSync(path.join(root, 'nodes', 'node-1'))).toBe(true);
