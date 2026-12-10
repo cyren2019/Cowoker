@@ -87,15 +87,20 @@ npm run dev:web
 
 访问 <http://localhost:5173>。
 
+`npm run dev:api` 启动前会检查 3001：被占用时打印占用进程并退出，避免旧进程继续用旧代码服务；清理后重启用 `npm run dev:api -- --force`。
+
 ## 验证
 
 ```bash
+npm run check          # 类型检查（api + web）+ 全部测试（含 harness 契约测试）
 npm run build          # API tsc + Web Vite
 npm test               # 运行状态机、运行时、凭据、用量与服务单测
-npm run test:harness   # harness 会话契约测试（先在 infra/harness 执行 npm install）
+npm run test:harness   # 只跑 harness 会话契约测试
 ADMIN_PASSWORD=<与 API 一致> npm run smoke
 # 打容器入口：API_BASE=http://127.0.0.1:8080/api ADMIN_PASSWORD=... npm run smoke
 ```
+
+`npm run check` 由 `.githooks/pre-commit` 在提交前执行；新克隆后运行一次 `git config core.hooksPath .githooks`。
 
 冒烟覆盖 **agent → 人工 → agent** 完整闭环：未登录拒绝、登录/会话、项目与流水线、环校验、单活跃运行、模型凭据只写不读与 provider 校验、根 agent 自动执行、人工开始/提交、第二个 agent 自动执行、工作区读写与越权/越界拒绝、通用事件白名单、登录限流、运行完成与事件完整性、用量与 transcript 查询接口。冒烟使用 `AGENT_RUNTIME=fake`（必须非生产），**不依赖真实模型凭据或 harness 镜像**。
 

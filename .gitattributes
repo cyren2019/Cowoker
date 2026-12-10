@@ -1,2 +1,5 @@
 # Harness image scripts run in Linux; keep LF even on Windows checkouts.
 infra/harness/** text eol=lf
+
+# Shell hooks are executed by sh (Git for Windows); CRLF breaks the shebang.
+.githooks/** text eol=lf
