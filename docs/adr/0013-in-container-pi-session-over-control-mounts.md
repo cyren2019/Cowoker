@@ -25,5 +25,5 @@
 - `result.json` 是信任边界：字段缺失时按失败处理，不把“没有结果”当成成功。
 - 会话目录保留在数据卷 `harness-sessions/<run>/<node>/<session>/control`，便于审计与排障；临时 `/agent` 在每次执行后删除。
 - 成本按 USD 记录；适配器给 `{amount, currency}` 时只接受 USD，其他币种记 null，避免混单位。
-- 需要 Docker attach 的能力（取消、实时插话、并发治理）在 #4 再评估，不影响本契约。
+- 需要 Docker attach 的能力（实时插话、并发治理）在 #4 评估；取消已用 SIGTERM → ACP `session/cancel` 实现，不需要 attach（见 [ADR-0014](0014-harness-lifecycle-cancel-concurrency-preflight.md)）。
 - `/agent` 与 `/control` 对容器内的 agent 进程可写（同一文件系统）；harness 在会话结束时总会覆盖 `result.json`。M1 接受该边界；若要防篡改，后续用独立用户或拆分挂载权限。

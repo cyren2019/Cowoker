@@ -156,4 +156,49 @@ describe('run engine', () => {
     expect(state.status).toBe('running');
     expect(state.nodes.A.status).toBe('ready');
   });
+
+  it('cancels a running agent node and waits for a decision when nothing can progress', () => {
+    let state = run({ nodes: [node('A', 'agent'), node('B', 'agent', ['A'])] });
+
+    state = apply(state, ev('node.start', { nodeId: 'A' }));
+    state = apply(state, ev('node.cancel', { nodeId: 'A' }));
+
+    expect(state.nodes.A.status).toBe('cancelled');
+    expect(state.nodes.B.status).toBe('blocked');
+    expect(state.status).toBe('awaiting_decision');
+    expect(() => apply(state, ev('node.cancel', { nodeId: 'A' }))).toThrow(EngineError);
+  });
+
+  it('cancels a queued ready node before it starts', () => {
+    let state = run({ nodes: [node('A', 'agent'), node('B', 'agent', ['A'])] });
+
+    state = apply(state, ev('node.cancel', { nodeId: 'A' }));
+
+    expect(state.nodes.A.status).toBe('cancelled');
+    expect(state.nodes.B.status).toBe('blocked');
+    expect(state.status).toBe('awaiting_decision');
+  });
+
+  it('keeps the run running when a retryable preflight failure can be retried', () => {
+    let state = run({ nodes: [node('A', 'agent'), node('B', 'human', ['A'])] });
+
+    state = apply(state, ev('node.start', { nodeId: 'A' }));
+    state = apply(
+      state,
+      ev('node.fail', {
+        nodeId: 'A',
+        error: '项目未配置模型凭据',
+        retryable: true,
+      }),
+    );
+
+    expect(state.nodes.A.status).toBe('failed');
+    expect(state.nodes.A.retryable).toBe(true);
+    expect(state.status).toBe('running');
+
+    state = apply(state, ev('node.retry', { nodeId: 'A' }));
+    expect(state.nodes.A.status).toBe('ready');
+    expect(state.nodes.A.retryable).toBeUndefined();
+    expect(state.status).toBe('running');
+  });
 });

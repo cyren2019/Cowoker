@@ -9,6 +9,7 @@ import { Readable, Writable } from 'node:stream';
 import { agent, methods, ndJsonStream } from '@agentclientprotocol/sdk';
 
 const sessions = new Map();
+const pending = new Map();
 const modelOptions = [
   {
     id: 'model',
@@ -32,6 +33,13 @@ agent({ name: 'fake-pi' })
     const session = sessions.get(params.sessionId);
     session.model = params.value;
     return { configOptions: modelOptions };
+  })
+  .onNotification(methods.agent.session.cancel, ({ params }) => {
+    const entry = pending.get(params.sessionId);
+    if (!entry) return;
+    clearTimeout(entry.timer);
+    pending.delete(params.sessionId);
+    entry.resolve({ stopReason: 'cancelled' });
   })
   .onRequest(methods.agent.session.prompt, async ({ params, client }) => {
     const sessionId = params.sessionId;
@@ -74,6 +82,15 @@ agent({ name: 'fake-pi' })
         cost: { amount: 0.01, currency: 'USD' },
       },
     });
+    if (JSON.stringify(params.prompt).includes('SLOW')) {
+      return await new Promise((resolve) => {
+        const timer = setTimeout(() => {
+          pending.delete(sessionId);
+          resolve({ stopReason: 'cancelled' });
+        }, 30_000);
+        pending.set(sessionId, { resolve, timer });
+      });
+    }
     writeFileSync(path.join(session.cwd, 'note.txt'), `model=${session.model}\n`, 'utf8');
     return { stopReason: 'end_turn' };
   })

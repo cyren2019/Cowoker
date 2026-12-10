@@ -2,7 +2,7 @@
 
 面向工控研发团队的本地部署协作平台。项目是一条版本化流水线，节点是工作项；人工节点与智能体节点通过节点私有目录中的交付物交接。
 
-当前仓库处于 **M1（骨架与最小闭环）**：登录/会话、项目与成员、流水线画布、角色卡版本、带事件溯源的运行状态机、真实 pi（`1.9.0`）ACP harness 与标签化容器运行时、项目级模型凭据、节点工作区文件、会话 transcript 与用量、审计与 Docker Compose 已打通。code-server 工作区、取消/并发预检与完整权限矩阵仍在后续迭代（见文末）。
+当前仓库处于 **M1（骨架与最小闭环）**：登录/会话、项目与成员、流水线画布、角色卡版本、带事件溯源的运行状态机、真实 pi（`1.9.0`）ACP harness 与标签化容器运行时、宽限取消与并发排队、项目级模型凭据、节点工作区文件、会话 transcript 与用量、审计与 Docker Compose 已打通。code-server 工作区、暂停/恢复与退回裁决 UI、完整权限矩阵仍在后续迭代（见文末）。
 
 - 设计文档：[v1 规格](docs/product/v1-spec.md) · [实施计划](docs/product/v1-implementation-plan.md) · [术语表](GLOSSARY.md)
 - 关键决策：[ADR](docs/adr/)
@@ -44,6 +44,8 @@ npm run build:harness   # docker build -t cowoker/harness-pi:1.9.0 infra/harness
 NODE_ENV=production
 AGENT_RUNTIME=container
 HARNESS_IMAGE=cowoker/harness-pi:1.9.0
+AGENT_CONCURRENCY_GLOBAL=4
+AGENT_CONCURRENCY_PROJECT=2
 # docker volume inspect infra_cowoker-data --format '{{ .Mountpoint }}'
 DATA_HOST_DIR=/var/lib/docker/volumes/infra_cowoker-data/_data
 ```
@@ -129,6 +131,9 @@ scripts         端到端冒烟脚本
 - AgentRuntime 端口：智能体节点只经端口执行；`AGENT_RUNTIME=fake` 供测试与本地演示，默认走容器运行时
 - 标签化 ContainerRunner：按运行/节点标签启动、停止、列出容器，启动时清理孤儿容器并写审计
 - 重启恢复先停止旧 harness 容器，再把中断的智能体节点 `fail → retry` 重排
+- 取消：`run.cancel` 与 `POST /runs/:id/nodes/:nodeId/cancel`；运行时先 5 秒宽限（容器 SIGTERM → ACP `session/cancel`）再 kill，节点 `cancelled` 并写审计
+- 并发：全局默认 4、单项目默认 2（`AGENT_CONCURRENCY_GLOBAL` / `AGENT_CONCURRENCY_PROJECT`），就绪节点按 FIFO 排队，超限保持 `ready`
+- 预检/认证失败立即 `failed` 且可读，标记为可重试，不会自动进入等待裁决
 - 项目级模型凭据：AES-256-GCM 加密、按项目 + provider、负责人/管理员维护、只写不读与审计；按角色卡模型解析、解密后写入每会话临时 `PI_CODING_AGENT_DIR`
 - 真实 pi `1.9.0` ACP harness：session brief（节点/角色卡/运行轮次/上游产物/输出声明/沙箱策略）、包装器与空挂载遮蔽项目 `.pi` 与上下文文件、可读的缺凭据/预检/harness 错误
 - 会话 transcript 按会话落盘并聚合工具更新；审计只写一条会话摘要；用量按运行/节点查询（token，可用时含 USD 成本）
@@ -137,7 +142,6 @@ scripts         端到端冒烟脚本
 
 待续（按实施计划）：
 
-- harness 生命周期：取消、重跑、并发上限、启动预检（#4）
 - 每节点 code-server 与同源反代、共享目录冲突检测（#5、#6）
 - 角色授予、代理角色、完整节点级权限矩阵（M3）
 - 人工/智能体节点的输出 glob 检查（artifactSpecs，#7）

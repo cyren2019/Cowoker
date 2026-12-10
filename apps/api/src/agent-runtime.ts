@@ -99,7 +99,38 @@ export interface AgentUsage {
 
 export type AgentRunOutcome =
   | { ok: true; summary?: string; usage?: AgentUsage }
-  | { ok: false; error: string; usage?: AgentUsage };
+  | {
+      ok: false;
+      error: string;
+      cancelled?: boolean;
+      /** Preflight/auth failures stay retryable instead of opening a decision. */
+      retryable?: boolean;
+      usage?: AgentUsage;
+    };
+
+export interface AgentCancelSelector {
+  runId: string;
+  nodeId?: string;
+}
+
+/** Run/node cancellation requests, including ones that arrive before a container. */
+class CancellationTracker {
+  private readonly runs = new Set<string>();
+  private readonly nodes = new Set<string>();
+
+  request({ runId, nodeId }: AgentCancelSelector): void {
+    if (nodeId) this.nodes.add(`${runId}:${nodeId}`);
+    else this.runs.add(runId);
+  }
+
+  isCancelled(runId: string, nodeId: string): boolean {
+    return this.runs.has(runId) || this.nodes.has(`${runId}:${nodeId}`);
+  }
+
+  clearNode(runId: string, nodeId: string): void {
+    this.nodes.delete(`${runId}:${nodeId}`);
+  }
+}
 
 export type UsageRecord = AgentUsage & {
   runId: string;
@@ -115,13 +146,20 @@ export type UsageRecord = AgentUsage & {
  */
 export interface AgentRuntime {
   execute(execution: AgentExecution): Promise<AgentRunOutcome>;
+  /** Stops active sessions for a run or a single node; optional for fake runtimes. */
+  cancel?(selector: AgentCancelSelector): Promise<void>;
   shutdown(): Promise<void>;
 }
 
 /** Run-state transitions and metering the executor reports to the coordinator. */
 export interface AgentNodeSink {
   done(runId: string, nodeId: string, note?: string): Promise<void>;
-  fail(runId: string, nodeId: string, error: string): Promise<void>;
+  fail(
+    runId: string,
+    nodeId: string,
+    error: string,
+    options?: { retryable?: boolean },
+  ): Promise<void>;
   usage?(record: UsageRecord): Promise<void>;
 }
 
@@ -130,8 +168,14 @@ export interface CredentialResolver {
   resolve(projectId: string, provider: string): Promise<ResolvedProjectCredential | null>;
 }
 
-function usageAudit(usage: AgentUsage | undefined): Record<string, unknown> {
-  if (!usage) return {};
+function cancelledOutcome(
+  message = 'harness 会话被取消',
+  usage?: AgentUsage,
+): AgentRunOutcome {
+  return { ok: false, cancelled: true, error: message, ...(usage ? { usage } : {}) };
+}
+
+function usageAudit(usage: AgentUsage | undefined): Record<string, unknown> {  if (!usage) return {};
   return Object.fromEntries(
     Object.entries({
       sessionId: usage.sessionId,
@@ -170,11 +214,23 @@ export class AgentNodeExecutor {
         ...detail,
         error: message,
       }, 'agent runtime');
-      await this.sink.fail(execution.runId, execution.nodeId, message);
+      await this.sink.fail(execution.runId, execution.nodeId, message, {
+        retryable: false,
+      });
       return;
     }
 
     await this.recordUsage(execution, outcome.usage);
+
+    if (!outcome.ok && outcome.cancelled) {
+      // The run/node cancel event already moved the node to `cancelled`;
+      // reporting another transition here would be rejected as stale.
+      await recordAuditSafely(this.audit, 'agent.runtime.cancelled', target, {
+        ...detail,
+        ...usageAudit(outcome.usage),
+      }, 'agent runtime');
+      return;
+    }
 
     if (outcome.ok) {
       try {
@@ -189,7 +245,7 @@ export class AgentNodeExecutor {
         const message = `完成事件写入失败：${errorMessage(error)}`;
         console.error('[executor] node.done:', error);
         await this.sink
-          .fail(execution.runId, execution.nodeId, message)
+          .fail(execution.runId, execution.nodeId, message, { retryable: false })
           .catch((failure) => console.error('[executor] fallback node.fail:', failure));
         return;
       }
@@ -206,7 +262,9 @@ export class AgentNodeExecutor {
       ...usageAudit(outcome.usage),
       error: outcome.error,
     }, 'agent runtime');
-    await this.sink.fail(execution.runId, execution.nodeId, outcome.error);
+    await this.sink.fail(execution.runId, execution.nodeId, outcome.error, {
+      retryable: outcome.retryable === true,
+    });
   }
 
   /** A metering failure must not hide the domain outcome. */
@@ -239,15 +297,37 @@ export interface FakeAgentRuntimeOptions {
  */
 export class FakeAgentRuntime implements AgentRuntime {
   private readonly delayMs: number;
+  private readonly waiters = new Map<string, () => void>();
+  private readonly cancellations = new CancellationTracker();
 
   constructor(options: FakeAgentRuntimeOptions = {}) {
     this.delayMs = Math.max(0, options.delayMs ?? 0);
   }
 
   async execute(execution: AgentExecution): Promise<AgentRunOutcome> {
-    if (this.delayMs > 0) {
-      await new Promise((resolve) => setTimeout(resolve, this.delayMs));
+    const key = `${execution.runId}:${execution.nodeId}`;
+    if (this.cancellations.isCancelled(execution.runId, execution.nodeId)) {
+      return cancelledOutcome('fake harness cancelled');
     }
+
+    if (this.delayMs > 0) {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(() => {
+          this.waiters.delete(key);
+          resolve();
+        }, this.delayMs);
+        this.waiters.set(key, () => {
+          clearTimeout(timer);
+          this.waiters.delete(key);
+          resolve();
+        });
+      });
+    }
+
+    if (this.cancellations.isCancelled(execution.runId, execution.nodeId)) {
+      return cancelledOutcome('fake harness cancelled');
+    }
+
     mkdirSync(execution.nodeDir, { recursive: true });
     writeFileSync(
       path.join(execution.nodeDir, 'agent-output.md'),
@@ -257,11 +337,22 @@ export class FakeAgentRuntime implements AgentRuntime {
     return { ok: true, summary: 'fake harness completed' };
   }
 
+  async cancel({ runId, nodeId }: AgentCancelSelector): Promise<void> {
+    this.cancellations.request({ runId, nodeId });
+
+    for (const [key, resolve] of this.waiters) {
+      if (key.startsWith(`${runId}:`) && (!nodeId || key === `${runId}:${nodeId}`)) {
+        resolve();
+      }
+    }
+  }
+
   async shutdown(): Promise<void> {}
 }
 
 export const DEFAULT_HARNESS_IMAGE = 'cowoker/harness-pi:1.9.0';
 export const DEFAULT_PI_COMMAND = '/app/bin/pi-cowoker';
+export const CANCEL_GRACE_SECONDS = 5;
 
 export interface ContainerAgentRuntimeOptions {
   runner: ContainerRunner;
@@ -321,6 +412,8 @@ export class ContainerAgentRuntime implements AgentRuntime {
   private readonly hostDataDir: string;
   private readonly promptTimeoutMs: number;
   private readonly active = new Map<string, { runId: string; nodeId: string }>();
+  private readonly cancelRequested = new Set<string>();
+  private readonly cancellations = new CancellationTracker();
 
   constructor(options: ContainerAgentRuntimeOptions) {
     this.runner = options.runner;
@@ -334,11 +427,20 @@ export class ContainerAgentRuntime implements AgentRuntime {
   }
 
   async execute(execution: AgentExecution): Promise<AgentRunOutcome> {
+    if (this.cancellations.isCancelled(execution.runId, execution.nodeId)) {
+      return cancelledOutcome();
+    }
+
     let prepared: PreparedSession;
     try {
       prepared = await this.prepare(execution);
     } catch (error) {
-      return { ok: false, error: errorMessage(error) };
+      return { ok: false, error: errorMessage(error), retryable: true };
+    }
+
+    if (this.cancellations.isCancelled(execution.runId, execution.nodeId)) {
+      this.removeAgentConfig(prepared);
+      return cancelledOutcome();
     }
 
     let id: string;
@@ -346,18 +448,44 @@ export class ContainerAgentRuntime implements AgentRuntime {
       id = (await this.runner.start(prepared.spec)).id;
     } catch (error) {
       this.removeAgentConfig(prepared);
-      return { ok: false, error: errorMessage(error) };
+      return { ok: false, error: errorMessage(error), retryable: true };
     }
 
     this.active.set(id, { runId: execution.runId, nodeId: execution.nodeId });
+    if (this.cancellations.isCancelled(execution.runId, execution.nodeId)) {
+      // Cancellation landed while the container was being created.
+      this.cancelRequested.add(id);
+      await this.runner
+        .stop(id, { graceSeconds: CANCEL_GRACE_SECONDS })
+        .catch((error) =>
+          console.error('[runtime] 取消启动中的容器失败:', errorMessage(error)),
+        );
+    }
     try {
       const { exitCode } = await this.runner.wait(id);
       const result = this.readResult(prepared.controlDir);
       const usage = this.usageFrom(result, prepared);
 
+      if (
+        this.cancelRequested.has(id) ||
+        this.cancellations.isCancelled(execution.runId, execution.nodeId)
+      ) {
+        return cancelledOutcome('harness 会话被取消', usage);
+      }
+
       if (result) {
         if (result.stopReason === 'cancelled') {
-          return { ok: false, error: 'harness 会话被取消', usage };
+          if (
+            this.cancelRequested.has(id) ||
+            this.cancellations.isCancelled(execution.runId, execution.nodeId)
+          ) {
+            return cancelledOutcome('harness 会话被取消', usage);
+          }
+          return {
+            ok: false,
+            error: 'harness 会话在未被平台取消的情况下返回 cancelled，按失败处理。',
+            usage,
+          };
         }
         if (result.stopReason === 'refusal') {
           return {
@@ -367,7 +495,12 @@ export class ContainerAgentRuntime implements AgentRuntime {
           };
         }
         if (result.ok === false) {
-          return { ok: false, error: this.resultError(result, exitCode), usage };
+          return {
+            ok: false,
+            error: this.resultError(result, exitCode),
+            retryable: isAuthFailure(result.error),
+            usage,
+          };
         }
         if (exitCode !== 0) {
           return {
@@ -408,6 +541,8 @@ export class ContainerAgentRuntime implements AgentRuntime {
       return { ok: false, error: `harness 执行失败：${errorMessage(error)}` };
     } finally {
       this.active.delete(id);
+      this.cancelRequested.delete(id);
+      this.cancellations.clearNode(execution.runId, execution.nodeId);
       await this.runner
         .remove(id)
         .catch((error) => console.error('[runtime] 清理容器失败:', errorMessage(error)));
@@ -714,6 +849,42 @@ export class ContainerAgentRuntime implements AgentRuntime {
     return path.posix.join(hostDataDir, relative);
   }
 
+  /**
+   * Graceful cancel: Docker sends SIGTERM, the harness sends ACP
+   * `session/cancel`, and the daemon kills the container after five seconds.
+   */
+  async cancel({ runId, nodeId }: AgentCancelSelector): Promise<void> {
+    this.cancellations.request({ runId, nodeId });
+
+    const targets = [...this.active.entries()].filter(
+      ([, entry]) => entry.runId === runId && (!nodeId || entry.nodeId === nodeId),
+    );
+
+    await Promise.all(
+      targets.map(async ([id, entry]) => {
+        this.cancelRequested.add(id);
+        await recordAuditSafely(
+          this.audit,
+          'agent.cancel.requested',
+          `${runId}/${entry.nodeId}`,
+          { containerId: id, graceSeconds: CANCEL_GRACE_SECONDS },
+          'agent runtime',
+        );
+        try {
+          await this.runner.stop(id, { graceSeconds: CANCEL_GRACE_SECONDS });
+        } catch (error) {
+          await recordAuditSafely(
+            this.audit,
+            'agent.cancel.stopFailed',
+            `${runId}/${entry.nodeId}`,
+            { containerId: id, error: errorMessage(error) },
+            'agent runtime',
+          );
+        }
+      }),
+    );
+  }
+
   /** Stops every tracked harness container; stop timeouts are audited. */
   async shutdown(): Promise<void> {
     const entries = [...this.active.keys()];
@@ -743,6 +914,12 @@ export class ContainerAgentRuntime implements AgentRuntime {
 
 function finiteNumber(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+function isAuthFailure(message: string | undefined): boolean {
+  return /401|403|unauthor|forbidden|invalid api key|api key|authentication|credential|凭据|认证/i.test(
+    message ?? '',
+  );
 }
 
 function harnessExitError(exitCode: number, logs: string, detail?: string): string {

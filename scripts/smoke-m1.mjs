@@ -235,6 +235,9 @@ async function main() {
   const fakeTranscript = await request('GET', `/runs/${runId}/nodes/build/transcript`);
   check(fakeTranscript.status === 404, 'fake harness 不产生真实 transcript (404)');
 
+  const cancelDone = await request('POST', `/runs/${runId}/nodes/build/cancel`);
+  check(cancelDone.status === 400, '已完成节点不可取消 (400)');
+
   const throttleUser = `throttle-${Date.now()}`;
   let lastStatus = 0;
   for (let attempt = 0; attempt < 6; attempt += 1) {

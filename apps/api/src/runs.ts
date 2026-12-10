@@ -11,6 +11,7 @@ import {
   NotFoundException,
   OnApplicationBootstrap,
   OnModuleDestroy,
+  Optional,
   Param,
   Post,
   Req,
@@ -22,6 +23,7 @@ import { Pool } from 'pg';
 import {
   AgentNodeExecutor,
   resolveAgentRuntimeMode,
+  type AgentCancelSelector,
   type AgentExecution,
   type AgentRoleCard,
   type AgentRuntime,
@@ -32,6 +34,11 @@ import { recordAuditSafely } from './audit-sink';
 import type { Account } from './auth';
 import { stopHarnessContainersForNode } from './container-cleanup';
 import type { ContainerRunner } from './container-runner';
+import {
+  agentConcurrencyLimits,
+  planAgentStarts,
+  type AgentCandidate,
+} from './concurrency';
 import { PG_POOL } from './db';
 import {
   applyEvent,
@@ -78,6 +85,7 @@ export class RunService {
     @Inject(PG_POOL) private readonly pool: Pool,
     private readonly projects: ProjectService,
     private readonly audit: AuditService,
+    @Optional() @Inject(AGENT_RUNTIME) private readonly runtime?: AgentRuntime,
   ) {}
 
   async load(runId: string): Promise<RunRecord> {
@@ -376,7 +384,59 @@ export class RunService {
       before,
       after: payload.nodeId ? state.nodes[payload.nodeId]?.status : state.status,
     });
+    if (payload.type === 'run.cancel') {
+      await this.cancelRuntime({ runId });
+    }
     return { state };
+  }
+
+  /** Stops one running agent node without cancelling the whole run. */
+  async cancelNode(
+    account: Account,
+    runId: string,
+    nodeId: string,
+  ): Promise<{ state: RunState }> {
+    const run = await this.load(runId);
+    await this.projects.access(account, run.project_id, true);
+
+    const graphNode = (run.pipeline.nodes as GraphNode[]).find((node) => node.id === nodeId);
+    if (!graphNode || graphNode.type !== 'agent') {
+      throw new BadRequestException('只能取消智能体节点');
+    }
+
+    const before = run.state.nodes[nodeId]?.status;
+    if (before === 'cancelled') return { state: run.state };
+    if (before !== 'running' && before !== 'ready') {
+      throw new BadRequestException('只有待执行或运行中的智能体节点可以取消');
+    }
+
+    const state = await this.applyWithRetry(runId, {
+      id: randomUUID(),
+      type: 'node.cancel',
+      nodeId,
+    });
+    await this.audit.record(account, 'run.node.cancel', runId, {
+      nodeId,
+      before,
+      after: 'cancelled',
+    });
+    await this.cancelRuntime({ runId, nodeId });
+    return { state };
+  }
+
+  private async cancelRuntime(selector: AgentCancelSelector): Promise<void> {
+    if (!this.runtime?.cancel) return;
+    try {
+      await this.runtime.cancel(selector);
+    } catch (error) {
+      await recordAuditSafely(
+        this.audit,
+        'agent.cancel.failed',
+        selector.runId,
+        { nodeId: selector.nodeId ?? null, error: errorMessage(error) },
+        'run cancel',
+      );
+    }
   }
 
   async appendSystem(runId: string, event: Partial<RunEvent> & { type: string }): Promise<RunState> {
@@ -586,6 +646,15 @@ export class RunsController {
     return this.runs.append(request.account, id, body);
   }
 
+  @Post('runs/:id/nodes/:nodeId/cancel')
+  cancelNode(
+    @Req() request: { account: Account },
+    @Param('id') id: string,
+    @Param('nodeId') nodeId: string,
+  ): Promise<{ state: RunState }> {
+    return this.runs.cancelNode(request.account, id, nodeId);
+  }
+
   @Post('runs/:id/nodes/:nodeId/start')
   start(
     @Req() request: { account: Account },
@@ -610,6 +679,10 @@ export class RunsController {
 export class RunCoordinator implements OnApplicationBootstrap, OnModuleDestroy {
   private timer?: NodeJS.Timeout;
   private readonly inFlight = new Set<string>();
+  private readonly activeByProject = new Map<string, number>();
+  private readonly readyOrder = new Map<string, number>();
+  private readonly limits = agentConcurrencyLimits();
+  private nextOrder = 0;
   private readonly executor: AgentNodeExecutor;
 
   constructor(
@@ -625,8 +698,13 @@ export class RunCoordinator implements OnApplicationBootstrap, OnModuleDestroy {
         done: async (runId, nodeId, note) => {
           await this.runs.appendSystem(runId, { type: 'node.done', nodeId, note });
         },
-        fail: async (runId, nodeId, error) => {
-          await this.runs.appendSystem(runId, { type: 'node.fail', nodeId, error });
+        fail: async (runId, nodeId, error, options) => {
+          await this.runs.appendSystem(runId, {
+            type: 'node.fail',
+            nodeId,
+            error,
+            ...(options?.retryable ? { retryable: true } : {}),
+          });
         },
         usage: async (record) => {
           await this.runs.recordUsage(record);
@@ -707,21 +785,59 @@ export class RunCoordinator implements OnApplicationBootstrap, OnModuleDestroy {
   }
 
   private async tick(): Promise<void> {
-    const { rows } = await this.pool.query("select id from runs where status = 'running'");
+    const { rows } = await this.pool.query(
+      "select id from runs where status = 'running' order by created_at, id",
+    );
+    const candidates: AgentCandidate[] = [];
+    const work = new Map<
+      string,
+      { run: RunRecord; nodeId: string; nodeName: string }
+    >();
+
     for (const row of rows) {
       const run = await this.runs.load(row.id);
       for (const node of Object.values(run.state.nodes)) {
         if (node.status !== 'ready' || node.type !== 'agent') continue;
-        const key = `${row.id}:${node.id}`;
-        if (this.inFlight.has(key)) continue;
+        const key = `${run.id}:${node.id}`;
+        if (this.inFlight.has(key) || work.has(key)) continue;
 
-        this.inFlight.add(key);
-        const graphNode = (run.pipeline.nodes as GraphNode[]).find((item) => item.id === node.id);
-        this.executionFor(run, node.id, graphNode?.name ?? node.id)
-          .then((execution) => this.execute(execution))
-          .catch((error) => console.error('[coordinator] execute:', error))
-          .finally(() => this.inFlight.delete(key));
+        let order = this.readyOrder.get(key);
+        if (order === undefined) {
+          order = ++this.nextOrder;
+          this.readyOrder.set(key, order);
+        }
+        candidates.push({ key, projectId: run.project_id, order });
+        const graphNode = (run.pipeline.nodes as GraphNode[]).find(
+          (item) => item.id === node.id,
+        );
+        work.set(key, {
+          run,
+          nodeId: node.id,
+          nodeName: graphNode?.name ?? node.id,
+        });
       }
+    }
+
+    for (const key of this.readyOrder.keys()) {
+      if (!work.has(key)) this.readyOrder.delete(key);
+    }
+
+    for (const key of planAgentStarts(candidates, this.activeByProject, this.limits)) {
+      const item = work.get(key);
+      if (!item || this.inFlight.has(key)) continue;
+
+      this.inFlight.add(key);
+      const projectId = item.run.project_id;
+      this.activeByProject.set(projectId, (this.activeByProject.get(projectId) ?? 0) + 1);
+      this.executionFor(item.run, item.nodeId, item.nodeName)
+        .then((execution) => this.execute(execution))
+        .catch((error) => console.error('[coordinator] execute:', error))
+        .finally(() => {
+          this.inFlight.delete(key);
+          const remaining = (this.activeByProject.get(projectId) ?? 1) - 1;
+          if (remaining > 0) this.activeByProject.set(projectId, remaining);
+          else this.activeByProject.delete(projectId);
+        });
     }
   }
 

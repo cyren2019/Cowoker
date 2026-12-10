@@ -207,7 +207,7 @@ running/paused/awaiting_decision ──取消──▶ cancelled
 
 - `completed` 与 `cancelled` 是终态。
 - 一个项目同时最多一个活跃运行（`running`/`paused`/`awaiting_decision`）。
-- “无路可走”= 没有 `ready`/`running`/`waiting_external` 节点，且存在 `failed` 或超限的退回目标。
+- “无路可走”= 没有 `ready`/`running`/`waiting_external` 节点，且存在 `failed`（不可重试）或超限的退回目标。（#4/ADR-0014 补充：节点被取消后若没有其他可推进节点，同样进入裁决。）
 - 取消会终止所有会话与外部作业；已完成节点保留。
 - 暂停只停止调度新就绪节点；运行中的节点跑完当前回合后停下。
 

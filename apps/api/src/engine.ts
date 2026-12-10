@@ -39,6 +39,8 @@ export interface NodeState {
   round: number;
   selected: string | null;
   error?: string;
+  /** A preflight/auth failure the owner can retry without opening a decision. */
+  retryable?: boolean;
 }
 
 export interface ReturnBudget {
@@ -78,6 +80,7 @@ export interface RunEvent {
   selected?: string;
   return?: { to: string; reason?: string };
   error?: string;
+  retryable?: boolean;
   [key: string]: unknown;
 }
 
@@ -226,8 +229,9 @@ function updateRun(state: RunState): void {
   if (state.status !== 'running') return;
 
   const progressing = nodes.some((node) => node.status === 'ready' || node.status === 'running');
-  const stuck = nodes.some((node) => node.status === 'failed');
-  if (!progressing && stuck) state.status = 'awaiting_decision';
+  const fatalFailure = nodes.some((node) => node.status === 'failed' && !node.retryable);
+  const cancelled = nodes.some((node) => node.status === 'cancelled');
+  if (!progressing && (fatalFailure || cancelled)) state.status = 'awaiting_decision';
 }
 
 function applyReturn(state: RunState, fromId: string, toId: string, reason: string): void {
@@ -347,6 +351,23 @@ function mutate(state: RunState, event: RunEvent): void {
       ensure(node.status === 'running', `node ${node.id} is ${node.status}, not running`);
       node.status = 'failed';
       node.error = event.error ?? 'failed';
+      node.retryable = event.retryable === true;
+      return;
+    }
+    case 'node.cancel': {
+      const nodeId = event.nodeId;
+      ensure(nodeId, 'nodeId required');
+      ensure(
+        state.status === 'running' || state.status === 'paused',
+        `cannot cancel node while ${state.status}`,
+      );
+      const node = getNode(state, nodeId);
+      ensure(
+        node.status === 'running' || node.status === 'ready',
+        `node ${node.id} is ${node.status}, not running or ready`,
+      );
+      node.status = 'cancelled';
+      delete node.retryable;
       return;
     }
     case 'node.retry': {
@@ -360,6 +381,7 @@ function mutate(state: RunState, event: RunEvent): void {
       );
       node.status = 'ready';
       delete node.error;
+      delete node.retryable;
       if (state.status === 'awaiting_decision' && !state.pendingReturn) state.status = 'running';
       return;
     }

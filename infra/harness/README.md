@@ -71,6 +71,8 @@ npm run build:harness
 
 另有 `transcript.jsonl`（逐事件，字符串截断）与 `transcript.md`（助手输出、思考、按 `toolCallId` 聚合的工具调用）。API 只在审计里写一条会话摘要，用 `usage_records` 记录 token/成本，transcript 路径存在该行。
 
+取消：容器收到 SIGTERM 后向适配器发送 ACP `session/cancel`，最多等 5 秒写出 `stopReason: "cancelled"` 的 `result.json` 并退出；超时由 Docker kill。
+
 ## 本地验证（无 Docker）
 
 契约测试用一个假 ACP 适配器跑通整条会话（需要先安装依赖）：

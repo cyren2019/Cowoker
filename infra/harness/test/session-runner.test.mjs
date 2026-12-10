@@ -113,3 +113,68 @@ test('writes a readable result when the session cannot start', async () => {
     rmSync(session.root, { recursive: true, force: true });
   }
 });
+
+test(
+  'sends session/cancel and exits within the grace period on SIGTERM',
+  { skip: process.platform === 'win32' ? 'Windows kill() terminates without a catchable signal' : false },
+  async () => {
+  const session = makeSession();
+  let child;
+  try {
+    writeFileSync(
+      path.join(session.control, 'execution.json'),
+      JSON.stringify({
+        prompt: 'SLOW：开始后等待取消',
+        model: 'deepseek/deepseek-flash',
+        cwd: session.work,
+        timeoutMs: 60_000,
+      }),
+      'utf8',
+    );
+
+    child = spawn(process.execPath, [runner], {
+      env: {
+        ...process.env,
+        COWOKER_SESSION_DIR: session.control,
+        COWOKER_ADAPTER_PATH: fakeAdapter,
+        PI_CODING_AGENT_DIR: session.agent,
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stderr = '';
+    child.stderr.on('data', (chunk) => {
+      stderr += chunk;
+    });
+    const exited = new Promise((resolve, reject) => {
+      child.on('error', reject);
+      child.on('exit', (code) => resolve(code));
+    });
+
+    const transcript = path.join(session.control, 'transcript.jsonl');
+    let started = false;
+    for (let i = 0; i < 100; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      if (existsSync(transcript) && readFileSync(transcript, 'utf8').includes('session.start')) {
+        started = true;
+        break;
+      }
+    }
+    assert.equal(started, true, `session did not start\n${stderr}`);
+
+    child.kill('SIGTERM');
+    const code = await Promise.race([
+      exited,
+      new Promise((_, reject) =>
+        setTimeout(() => reject(new Error(`runner did not exit\n${stderr}`)), 6_000),
+      ),
+    ]);
+
+    assert.equal(code, 0);
+    const result = JSON.parse(readFileSync(path.join(session.control, 'result.json'), 'utf8'));
+    assert.equal(result.ok, false);
+    assert.equal(result.stopReason, 'cancelled');
+  } finally {
+    child?.kill('SIGKILL');
+    rmSync(session.root, { recursive: true, force: true });
+  }
+});

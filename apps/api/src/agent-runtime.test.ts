@@ -162,6 +162,19 @@ describe('FakeAgentRuntime', () => {
     expect(content).toContain('# 编码');
     expect(content).toContain('Fake harness output');
   });
+
+  it('stops a delayed fake session when cancelled', async () => {
+    const runtime = new FakeAgentRuntime({ delayMs: 30_000 });
+    const input = execution();
+
+    const running = runtime.execute(input);
+    await runtime.cancel?.({ runId: 'run-1', nodeId: 'node-1' });
+    const outcome = await running;
+
+    expect(outcome.ok).toBe(false);
+    if (!outcome.ok) expect(outcome.cancelled).toBe(true);
+    expect(existsSync(path.join(input.nodeDir, 'agent-output.md'))).toBe(false);
+  });
 });
 
 describe('AgentNodeExecutor', () => {
@@ -261,6 +274,57 @@ describe('AgentNodeExecutor', () => {
     expect(sink.fail).not.toHaveBeenCalled();
   });
 
+  it('marks preflight and auth failures retryable', async () => {
+    const runtime: AgentRuntime = {
+      execute: vi.fn(async () => ({
+        ok: false as const,
+        error: '项目未配置模型凭据',
+        retryable: true,
+      })),
+      shutdown: vi.fn(async () => {}),
+    };
+    const sink = {
+      done: vi.fn(async () => {}),
+      fail: vi.fn(async () => {}),
+      usage: vi.fn(async () => {}),
+    };
+    const audit = { record: vi.fn(async () => {}) };
+
+    await new AgentNodeExecutor(runtime, sink, audit).run(execution());
+
+    expect(sink.fail).toHaveBeenCalledWith('run-1', 'node-1', '项目未配置模型凭据', {
+      retryable: true,
+    });
+  });
+
+  it('audits a cancelled runtime without touching node state again', async () => {
+    const runtime: AgentRuntime = {
+      execute: vi.fn(async () => ({
+        ok: false as const,
+        cancelled: true,
+        error: 'harness 会话被取消',
+      })),
+      shutdown: vi.fn(async () => {}),
+    };
+    const sink = {
+      done: vi.fn(async () => {}),
+      fail: vi.fn(async () => {}),
+      usage: vi.fn(async () => {}),
+    };
+    const audit = { record: vi.fn(async () => {}) };
+
+    await new AgentNodeExecutor(runtime, sink, audit).run(execution());
+
+    expect(sink.done).not.toHaveBeenCalled();
+    expect(sink.fail).not.toHaveBeenCalled();
+    expect(audit.record).toHaveBeenCalledWith(
+      null,
+      'agent.runtime.cancelled',
+      'run-1',
+      expect.objectContaining({ nodeId: 'node-1' }),
+    );
+  });
+
   it('fails the node with the runtime error and audits it', async () => {
     const runtime: AgentRuntime = {
       execute: vi.fn(async () => ({ ok: false as const, error: '容器启动失败：镜像不存在' })),
@@ -276,7 +340,9 @@ describe('AgentNodeExecutor', () => {
     await new AgentNodeExecutor(runtime, sink, audit).run(execution());
 
     expect(sink.done).not.toHaveBeenCalled();
-    expect(sink.fail).toHaveBeenCalledWith('run-1', 'node-1', '容器启动失败：镜像不存在');
+    expect(sink.fail).toHaveBeenCalledWith('run-1', 'node-1', '容器启动失败：镜像不存在', {
+      retryable: false,
+    });
     expect(audit.record).toHaveBeenCalledWith(
       null,
       'agent.runtime.failed',
@@ -301,7 +367,9 @@ describe('AgentNodeExecutor', () => {
 
     await new AgentNodeExecutor(runtime, sink, audit).run(execution());
 
-    expect(sink.fail).toHaveBeenCalledWith('run-1', 'node-1', 'docker socket unavailable');
+    expect(sink.fail).toHaveBeenCalledWith('run-1', 'node-1', 'docker socket unavailable', {
+      retryable: false,
+    });
     expect(audit.record).toHaveBeenCalledWith(
       null,
       'agent.runtime.failed',
@@ -330,6 +398,7 @@ describe('AgentNodeExecutor', () => {
       'run-1',
       'node-1',
       expect.stringContaining('完成事件写入失败：node is cancelled'),
+      { retryable: false },
     );
     expect(audit.record).not.toHaveBeenCalledWith(
       null,
@@ -357,7 +426,9 @@ describe('AgentNodeExecutor', () => {
 
     await new AgentNodeExecutor(runtime, sink, audit).run(execution());
 
-    expect(sink.fail).toHaveBeenCalledWith('run-1', 'node-1', 'harness crashed');
+    expect(sink.fail).toHaveBeenCalledWith('run-1', 'node-1', 'harness crashed', {
+      retryable: false,
+    });
   });
 });
 
@@ -541,6 +612,7 @@ describe('ContainerAgentRuntime', () => {
 
     expect(outcome.ok).toBe(false);
     if (!outcome.ok) {
+      expect(outcome.retryable).toBe(true);
       expect(outcome.error).toContain('deepseek');
       expect(outcome.error).toContain('凭据');
     }
@@ -668,10 +740,11 @@ describe('ContainerAgentRuntime', () => {
     expect(outcome.ok).toBe(false);
     if (outcome.ok) return;
     expect(outcome.error).toContain('DeepSeek 返回 401');
+    expect(outcome.retryable).toBe(true);
     expect(outcome.usage).toMatchObject({ sessionId: 'session-1', tokensUsed: 42 });
   });
 
-  it('treats a cancelled session as a failure', async () => {
+  it('treats an untracked cancelled session as a harness failure', async () => {
     const runner = new FakeContainerRunner();
     runner.waitImpl = async (id) => {
       runner.writeResult(id, {
@@ -687,7 +760,53 @@ describe('ContainerAgentRuntime', () => {
     const outcome = await runtime.execute(execution());
 
     expect(outcome.ok).toBe(false);
-    if (!outcome.ok) expect(outcome.error).toContain('取消');
+    if (!outcome.ok) {
+      expect(outcome.cancelled).toBeUndefined();
+      expect(outcome.error).toContain('未被平台取消');
+    }
+  });
+
+  it('does not start a container when cancellation arrived first', async () => {
+    const runner = new FakeContainerRunner();
+    const runtime = runtimeWith(runner);
+
+    await runtime.cancel({ runId: 'run-1', nodeId: 'node-1' });
+    const outcome = await runtime.execute(execution());
+
+    expect(outcome.ok).toBe(false);
+    if (!outcome.ok) expect(outcome.cancelled).toBe(true);
+    expect(runner.specs).toHaveLength(0);
+  });
+
+  it('cancels a running harness with a five-second grace period', async () => {
+    const runner = new FakeContainerRunner();
+    let release!: (value: { exitCode: number }) => void;
+    runner.waitImpl = () =>
+      new Promise((resolve) => {
+        release = resolve;
+      });
+    const audit = { record: vi.fn(async () => {}) };
+    const runtime = runtimeWith(runner, { audit });
+    const running = runtime.execute(execution());
+
+    await vi.waitFor(() => expect(runner.specs).toHaveLength(1));
+    await runtime.cancel({ runId: 'run-1', nodeId: 'node-1' });
+
+    expect(runner.stopped).toEqual([
+      { id: 'c1', options: { graceSeconds: 5 } },
+    ]);
+    expect(audit.record).toHaveBeenCalledWith(
+      null,
+      'agent.cancel.requested',
+      'run-1/node-1',
+      expect.objectContaining({ containerId: 'c1', graceSeconds: 5 }),
+    );
+
+    release({ exitCode: 0 });
+    const outcome = await running;
+    expect(outcome.ok).toBe(false);
+    if (!outcome.ok) expect(outcome.cancelled).toBe(true);
+    expect(runner.removed).toEqual(['c1']);
   });
 
   it('fails when the harness exits successfully without a result file', async () => {
@@ -733,6 +852,7 @@ describe('ContainerAgentRuntime', () => {
     expect(outcome).toEqual({
       ok: false,
       error: '镜像不存在：cowoker/harness-pi:1.9.0',
+      retryable: true,
     });
     expect(runner.removed).toEqual([]);
   });

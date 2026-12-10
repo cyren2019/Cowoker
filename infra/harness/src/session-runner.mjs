@@ -42,6 +42,14 @@ const state = {
   stopReason: null,
 };
 
+let activeContext = null;
+let activeSessionId = null;
+let cancelRequested = false;
+let cancelTimer = null;
+let finished = false;
+const startedAt = new Date().toISOString();
+const started = Date.now();
+
 function clip(value, depth = 0) {
   if (typeof value === 'string') {
     return value.length > 4000 ? `${value.slice(0, 4000)}…` : value;
@@ -234,6 +242,56 @@ function loadExecution() {
   }
 }
 
+function finish(failure) {
+  if (finished) return;
+  finished = true;
+  if (cancelTimer) clearTimeout(cancelTimer);
+
+  writeTranscript();
+  writeResult({
+    ok: !failure && !cancelRequested,
+    summary:
+      failure || cancelRequested
+        ? null
+        : `pi 会话完成：${state.stopReason || 'end_turn'}`,
+    error: cancelRequested ? null : failure,
+    stopReason: cancelRequested ? 'cancelled' : state.stopReason,
+    sessionId: state.sessionId,
+    model: state.model,
+    usage: state.usage,
+    toolCalls: state.tools.size,
+    updates: state.updates,
+    startedAt,
+    endedAt: new Date().toISOString(),
+    durationMs: Date.now() - started,
+  });
+
+  process.exit(failure && !cancelRequested ? 1 : 0);
+}
+
+/**
+ * Docker stop sends SIGTERM. Forward ACP session/cancel, then give the
+ * adapter five seconds before exiting ourselves; the daemon kills the
+ * container after its own five-second grace.
+ */
+function requestCancel() {
+  if (cancelRequested || finished) return;
+  cancelRequested = true;
+  record('cancel.requested', { sessionId: state.sessionId });
+
+  if (activeContext && activeSessionId) {
+    activeContext
+      .notify(methods.agent.session.cancel, { sessionId: activeSessionId })
+      .catch((error) => record('cancel.notifyFailed', { error: describeError(error) }));
+    cancelTimer = setTimeout(() => finish(null), 5000);
+  } else {
+    finish(null);
+  }
+}
+
+process.on('SIGTERM', requestCancel);
+process.on('SIGINT', requestCancel);
+
 async function main() {
   const execution = loadExecution();
   if (typeof execution.prompt !== 'string' || !execution.prompt.trim()) {
@@ -292,6 +350,7 @@ async function main() {
     await app.connectWith(
       ndJsonStream(Writable.toWeb(child.stdin), Readable.toWeb(child.stdout)),
       async (ctx) => {
+        activeContext = ctx;
         const init = await withTimeout(
           ctx.request(methods.agent.initialize, {
             protocolVersion: PROTOCOL_VERSION,
@@ -311,6 +370,7 @@ async function main() {
           'session/new',
         );
         state.sessionId = session.sessionId;
+        activeSessionId = session.sessionId;
         record('session.start', { sessionId: session.sessionId, cwd });
 
         const configOptions =
@@ -338,6 +398,8 @@ async function main() {
         state.stopReason = promptResult?.stopReason ?? null;
         record('prompt.result', { result: promptResult });
         session.dispose();
+        activeSessionId = null;
+        activeContext = null;
       },
     );
   } finally {
@@ -345,8 +407,6 @@ async function main() {
   }
 }
 
-const startedAt = new Date().toISOString();
-const started = Date.now();
 let failure = null;
 
 try {
@@ -356,22 +416,4 @@ try {
   console.error('[harness] session failed:', failure);
 }
 
-writeTranscript();
-writeResult({
-  ok: !failure,
-  summary: failure
-    ? null
-    : `pi 会话完成：${state.stopReason || 'end_turn'}`,
-  error: failure,
-  stopReason: state.stopReason,
-  sessionId: state.sessionId,
-  model: state.model,
-  usage: state.usage,
-  toolCalls: state.tools.size,
-  updates: state.updates,
-  startedAt,
-  endedAt: new Date().toISOString(),
-  durationMs: Date.now() - started,
-});
-
-process.exitCode = failure ? 1 : 0;
+finish(failure);
