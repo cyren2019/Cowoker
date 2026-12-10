@@ -134,7 +134,17 @@ async function main() {
 
   const graph = {
     nodes: [
-      { id: 'draft', type: 'agent', name: '初稿', deps: [], position: { x: 0, y: 0 } },
+      {
+        id: 'draft',
+        type: 'agent',
+        name: '初稿',
+        deps: [],
+        position: { x: 0, y: 0 },
+        outputs: [
+          { name: '初稿', glob: 'agent-output.md', required: true },
+          { name: '可选截图', glob: '*.png', required: false },
+        ],
+      },
       {
         id: 'plan',
         type: 'human',
@@ -142,8 +152,16 @@ async function main() {
         deps: ['draft'],
         assigneeId: adminId,
         position: { x: 0, y: 120 },
+        outputs: [{ name: '计划', glob: 'notes/*.md', required: true }],
       },
-      { id: 'build', type: 'agent', name: '编码', deps: ['plan'], position: { x: 0, y: 240 } },
+      {
+        id: 'build',
+        type: 'agent',
+        name: '编码',
+        deps: ['plan'],
+        position: { x: 0, y: 240 },
+        outputs: [{ name: '编码产物', glob: 'agent-output.md', required: true }],
+      },
     ],
   };
   const saved = await request('PUT', `/projects/${projectId}/pipeline`, { graph });
@@ -187,6 +205,20 @@ async function main() {
   const started = await request('POST', `/runs/${runId}/nodes/plan/start`);
   check(started.data?.state?.nodes?.plan?.status === 'running', '人工节点开始');
 
+  const blockedSubmit = await request('POST', `/runs/${runId}/nodes/plan/submit`, {
+    note: '提前提交',
+  });
+  check(
+    blockedSubmit.status === 400 && blockedSubmit.data?.missing?.[0]?.glob === 'notes/*.md',
+    '缺少必需输出时不能提交 (400)',
+  );
+
+  const written = await request('PUT', `/projects/${projectId}/nodes/plan/file`, {
+    path: 'notes/plan.md',
+    content: '人工补充说明\n',
+  });
+  check(written.status === 200, '人工节点工作区可写入文件');
+
   const submitted = await request('POST', `/runs/${runId}/nodes/plan/submit`, { note: '需求已确认' });
   check(submitted.data?.state?.nodes?.plan?.status === 'done', '人工节点提交完成');
   check(submitted.data?.state?.nodes?.build?.status === 'ready', '下游 agent 节点就绪');
@@ -216,12 +248,6 @@ async function main() {
     content: '人工覆盖\n',
   });
   check(agentWrite.status === 403, '智能体节点目录不可写 (403)');
-
-  const written = await request('PUT', `/projects/${projectId}/nodes/plan/file`, {
-    path: 'notes/plan.md',
-    content: '人工补充说明\n',
-  });
-  check(written.status === 200, '人工节点工作区可写入文件');
 
   const missing = await request(
     'GET',

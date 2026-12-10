@@ -9,6 +9,11 @@ import {
   writeFileSync,
 } from 'node:fs';
 import path from 'node:path';
+import {
+  describeOutputSpecs,
+  missingRequiredArtifacts,
+  type OutputSpec,
+} from './artifacts';
 import { recordAuditSafely, type AuditSink } from './audit-sink';
 import {
   COWOKER_LABELS,
@@ -58,6 +63,7 @@ export interface AgentRoleCard {
   process: string;
   inputs: string;
   outputs: string;
+  artifactSpecs: OutputSpec[];
   agentProfile: AgentProfile | null;
 }
 
@@ -82,6 +88,8 @@ export interface AgentExecution {
   prompt: string | null;
   /** Node-level output declaration, falling back to the role card's outputs. */
   outputs: string | null;
+  /** Machine-checkable output declaration used to gate completion. */
+  artifactSpecs: OutputSpec[];
 }
 
 export interface AgentUsage {
@@ -233,6 +241,33 @@ export class AgentNodeExecutor {
     }
 
     if (outcome.ok) {
+      let missing: OutputSpec[];
+      try {
+        missing = missingRequiredArtifacts(execution.nodeDir, execution.artifactSpecs);
+      } catch (error) {
+        const message = `无法检查输出声明：${errorMessage(error)}`;
+        await recordAuditSafely(this.audit, 'agent.artifacts.checkFailed', target, {
+          ...detail,
+          error: message,
+        }, 'agent runtime');
+        await this.sink.fail(execution.runId, execution.nodeId, message, {
+          retryable: false,
+        });
+        return;
+      }
+      if (missing.length) {
+        await recordAuditSafely(this.audit, 'agent.artifacts.missing', target, {
+          ...detail,
+          missing: missing.map((spec) => ({ name: spec.name, glob: spec.glob })),
+        }, 'agent runtime');
+        await this.sink.fail(
+          execution.runId,
+          execution.nodeId,
+          `缺少必需输出：${describeOutputSpecs(missing)}`,
+          { retryable: false },
+        );
+        return;
+      }
       try {
         await this.sink.done(
           execution.runId,
@@ -636,6 +671,7 @@ export class ContainerAgentRuntime implements AgentRuntime {
         roleCard: execution.roleCard,
         upstream: execution.upstream,
         outputs: execution.outputs,
+        artifactSpecs: execution.artifactSpecs,
         task: execution.prompt,
       });
       writeFileSync(

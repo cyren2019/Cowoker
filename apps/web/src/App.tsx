@@ -10,6 +10,7 @@ import type {
   GraphNode,
   Member,
   NodeType,
+  OutputSpec,
   Project,
   RoleCard,
   Run,
@@ -392,7 +393,7 @@ function ProjectPage({ account, projectId }: { account: Account; projectId: stri
 
   const submitNode = async (nodeId: string): Promise<void> => {
     if (!run) return;
-    const note = window.prompt('提交说明（可选）', '');
+    const note = window.prompt('提交说明（没有必需输出时必填）', '');
     if (note === null) return;
     try {
       const result = await submitWithSharedConfirmation(run.id, nodeId, note);
@@ -893,7 +894,7 @@ function WorkspacePage({
 
   const submit = async (): Promise<void> => {
     if (!run) return;
-    const note = window.prompt('提交说明', '');
+    const note = window.prompt('提交说明（没有必需输出时必填）', '');
     if (note === null) return;
     try {
       await submitWithSharedConfirmation(run.id, nodeId, note);
@@ -1152,11 +1153,13 @@ function RoleCardsPage({ account }: { account: Account }) {
     process: '',
     inputs: '',
     outputs: '',
+    artifactSpecs: [] as OutputSpec[],
     agent: true,
     harness: 'pi',
     model: 'deepseek/deepseek-flash',
     prompt: '',
   });
+  const [editingId, setEditingId] = useState('');
 
   const load = (): void => {
     api.roleCards().then(setCards).catch((caught: any) => setError(caught.message));
@@ -1166,20 +1169,76 @@ function RoleCardsPage({ account }: { account: Account }) {
     load();
   }, []);
 
+  const blankForm = () => ({
+    name: '',
+    goal: '',
+    process: '',
+    inputs: '',
+    outputs: '',
+    artifactSpecs: [] as OutputSpec[],
+    agent: true,
+    harness: 'pi',
+    model: 'deepseek/deepseek-flash',
+    prompt: '',
+  });
+
+  const startEdit = (card: RoleCard): void => {
+    const profile = card.version.agentProfile;
+    setForm({
+      name: card.name,
+      goal: card.version.goal,
+      process: card.version.process,
+      inputs: card.version.inputs,
+      outputs: card.version.outputs,
+      artifactSpecs: (card.version.artifactSpecs ?? []).map((spec) => ({ ...spec })),
+      agent: Boolean(profile),
+      harness: typeof profile?.harness === 'string' ? profile.harness : 'pi',
+      model:
+        typeof profile?.model === 'string' ? profile.model : 'deepseek/deepseek-flash',
+      prompt: typeof profile?.prompt === 'string' ? profile.prompt : '',
+    });
+    setEditingId(card.id);
+    setError('');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const cancelEdit = (): void => {
+    setEditingId('');
+    setForm(blankForm());
+  };
+
+  const updateSpec = (index: number, patch: Partial<OutputSpec>): void => {
+    setForm({
+      ...form,
+      artifactSpecs: form.artifactSpecs.map((spec, current) =>
+        current === index ? { ...spec, ...patch } : spec,
+      ),
+    });
+  };
+
   const submit = async (event: FormEvent): Promise<void> => {
     event.preventDefault();
+    const body = {
+      name: form.name,
+      goal: form.goal,
+      process: form.process,
+      inputs: form.inputs,
+      outputs: form.outputs,
+      artifactSpecs: form.artifactSpecs.filter(
+        (spec) => spec.name.trim() && spec.glob.trim(),
+      ),
+      agentProfile: form.agent
+        ? { harness: form.harness, model: form.model, prompt: form.prompt }
+        : null,
+    };
     try {
-      await api.createRoleCard({
-        name: form.name,
-        goal: form.goal,
-        process: form.process,
-        inputs: form.inputs,
-        outputs: form.outputs,
-        agentProfile: form.agent
-          ? { harness: form.harness, model: form.model, prompt: form.prompt }
-          : null,
-      });
-      setForm({ ...form, name: '', goal: '', process: '', inputs: '', outputs: '', prompt: '' });
+      if (editingId) {
+        await api.addRoleCardVersion(editingId, body);
+      } else {
+        await api.createRoleCard(body);
+      }
+      setEditingId('');
+      setForm(blankForm());
       load();
     } catch (caught: any) {
       setError(caught.message);
@@ -1195,10 +1254,27 @@ function RoleCardsPage({ account }: { account: Account }) {
           <div className="card" key={card.id}>
             <div className="section-head">
               <strong>{card.name}</strong>
-              <span className="badge">v{card.currentVersion}</span>
+              <div className="actions">
+                <span className="badge">v{card.currentVersion}</span>
+                {account.isAdmin && (
+                  <button className="ghost" onClick={() => startEdit(card)}>
+                    编辑
+                  </button>
+                )}
+              </div>
             </div>
             <p>{card.version.goal}</p>
             <p className="hint">输出：{card.version.outputs || '—'}</p>
+            {card.version.artifactSpecs?.length ? (
+              <div className="actions">
+                {card.version.artifactSpecs.map((spec, index) => (
+                  <span className="badge" key={`${spec.name}-${index}`}>
+                    {spec.name} · {spec.glob}
+                    {spec.required ? ' · 必需' : ''}
+                  </span>
+                ))}
+              </div>
+            ) : null}
             {card.version.agentProfile && (
               <span className="badge">
                 agent · {String(card.version.agentProfile.harness ?? '')}
@@ -1209,12 +1285,67 @@ function RoleCardsPage({ account }: { account: Account }) {
       </div>
       {account.isAdmin && (
         <form className="card form" onSubmit={submit}>
-          <h3>新建角色卡</h3>
-          <label>名称<input value={form.name} onChange={(event) => setForm({ ...form, name: event.target.value })} required /></label>
+          <h3>{editingId ? '新增角色卡版本' : '新建角色卡'}</h3>
+          <label>名称<input value={form.name} onChange={(event) => setForm({ ...form, name: event.target.value })} disabled={Boolean(editingId)} required /></label>
           <label>目标<input value={form.goal} onChange={(event) => setForm({ ...form, goal: event.target.value })} /></label>
           <label>工作内容<textarea value={form.process} onChange={(event) => setForm({ ...form, process: event.target.value })} /></label>
           <label>输入<input value={form.inputs} onChange={(event) => setForm({ ...form, inputs: event.target.value })} /></label>
           <label>输出<input value={form.outputs} onChange={(event) => setForm({ ...form, outputs: event.target.value })} /></label>
+          <div className="specs">
+            <strong>输出声明</strong>
+            <p className="hint">
+              相对节点目录的 glob；* 不跨目录，** 跨目录；必需输出缺失时节点不能完成。
+            </p>
+            {form.artifactSpecs.map((spec, index) => (
+              <div className="spec-row" key={index}>
+                <input
+                  placeholder="名称"
+                  value={spec.name}
+                  onChange={(event) => updateSpec(index, { name: event.target.value })}
+                />
+                <input
+                  placeholder="glob，如 **/*.md"
+                  value={spec.glob}
+                  onChange={(event) => updateSpec(index, { glob: event.target.value })}
+                />
+                <label className="checkbox">
+                  <input
+                    type="checkbox"
+                    checked={spec.required}
+                    onChange={(event) => updateSpec(index, { required: event.target.checked })}
+                  />
+                  必需
+                </label>
+                <button
+                  type="button"
+                  className="ghost"
+                  onClick={() =>
+                    setForm({
+                      ...form,
+                      artifactSpecs: form.artifactSpecs.filter((_, current) => current !== index),
+                    })
+                  }
+                >
+                  删除
+                </button>
+              </div>
+            ))}
+            <button
+              type="button"
+              className="ghost"
+              onClick={() =>
+                setForm({
+                  ...form,
+                  artifactSpecs: [
+                    ...form.artifactSpecs,
+                    { name: '', glob: '', required: true },
+                  ],
+                })
+              }
+            >
+              + 添加输出声明
+            </button>
+          </div>
           <label className="checkbox">
             <input type="checkbox" checked={form.agent} onChange={(event) => setForm({ ...form, agent: event.target.checked })} />
             智能体角色
@@ -1226,7 +1357,14 @@ function RoleCardsPage({ account }: { account: Account }) {
               <label>Prompt<textarea value={form.prompt} onChange={(event) => setForm({ ...form, prompt: event.target.value })} /></label>
             </>
           )}
-          <button className="primary">创建</button>
+          <div className="actions">
+            <button className="primary">{editingId ? '保存新版本' : '创建'}</button>
+            {editingId && (
+              <button type="button" className="ghost" onClick={cancelEdit}>
+                取消编辑
+              </button>
+            )}
+          </div>
         </form>
       )}
     </section>

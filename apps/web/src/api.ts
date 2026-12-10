@@ -97,6 +97,11 @@ export const api = {
   roleCards: () => request<RoleCard[]>('/role-cards'),
   createRoleCard: (body: unknown) =>
     request<RoleCard>('/role-cards', { method: 'POST', body: JSON.stringify(body) }),
+  addRoleCardVersion: (cardId: string, body: unknown) =>
+    request<RoleCard>(`/role-cards/${cardId}/versions`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
 
   runs: (projectId: string) => request<any[]>(`/projects/${projectId}/runs`),
   createRun: (projectId: string) =>

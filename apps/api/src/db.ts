@@ -71,10 +71,15 @@ create table if not exists role_card_versions (
   process text not null default '',
   inputs text not null default '',
   outputs text not null default '',
+  artifact_specs jsonb not null default '[]'::jsonb,
   agent_profile jsonb,
   created_at timestamptz not null default now(),
   unique (card_id, version)
 );
+
+-- #7: output declarations were added after the first M1 schema.
+alter table role_card_versions
+  add column if not exists artifact_specs jsonb not null default '[]'::jsonb;
 
 create table if not exists role_grants (
   project_id text not null references projects(id) on delete cascade,

@@ -54,6 +54,7 @@ const roleCard = {
   process: '合理引用输入版本并发布可交接的成果。',
   inputs: '需求说明、研发基线',
   outputs: '代码或设计成果、验证说明',
+  artifactSpecs: [],
   agentProfile: { model: 'deepseek/deepseek-flash', prompt: '实现功能并记录假设。' },
 };
 
@@ -71,6 +72,7 @@ const execution = (overrides: Partial<AgentExecution> = {}): AgentExecution => (
   model: 'deepseek/deepseek-flash',
   prompt: '实现功能并记录假设。',
   outputs: '实现说明.md',
+  artifactSpecs: [],
   ...overrides,
 });
 
@@ -200,6 +202,62 @@ describe('AgentNodeExecutor', () => {
       'agent.runtime.completed',
       'run-1',
       expect.objectContaining({ nodeId: 'node-1' }),
+    );
+  });
+
+  it('completes when every required artifact exists', async () => {
+    const runtime: AgentRuntime = {
+      execute: vi.fn(async () => ({ ok: true as const, summary: 'done' })),
+      shutdown: vi.fn(async () => {}),
+    };
+    const sink = {
+      done: vi.fn(async () => {}),
+      fail: vi.fn(async () => {}),
+      usage: vi.fn(async () => {}),
+    };
+    const audit = { record: vi.fn(async () => {}) };
+    const input = execution({
+      artifactSpecs: [{ name: '实现说明', glob: '*.md', required: true }],
+    });
+    mkdirSync(input.nodeDir, { recursive: true });
+    writeFileSync(path.join(input.nodeDir, 'agent-output.md'), 'done');
+
+    await new AgentNodeExecutor(runtime, sink, audit).run(input);
+
+    expect(sink.done).toHaveBeenCalledWith('run-1', 'node-1', 'done');
+    expect(sink.fail).not.toHaveBeenCalled();
+  });
+
+  it('fails the node when a required artifact is missing', async () => {
+    const runtime: AgentRuntime = {
+      execute: vi.fn(async () => ({ ok: true as const, summary: 'done' })),
+      shutdown: vi.fn(async () => {}),
+    };
+    const sink = {
+      done: vi.fn(async () => {}),
+      fail: vi.fn(async () => {}),
+      usage: vi.fn(async () => {}),
+    };
+    const audit = { record: vi.fn(async () => {}) };
+    const input = execution({
+      artifactSpecs: [{ name: '实现说明', glob: '*.md', required: true }],
+    });
+    mkdirSync(input.nodeDir, { recursive: true });
+
+    await new AgentNodeExecutor(runtime, sink, audit).run(input);
+
+    expect(sink.done).not.toHaveBeenCalled();
+    expect(sink.fail).toHaveBeenCalledWith(
+      'run-1',
+      'node-1',
+      '缺少必需输出：实现说明（*.md）',
+      { retryable: false },
+    );
+    expect(audit.record).toHaveBeenCalledWith(
+      null,
+      'agent.artifacts.missing',
+      'run-1',
+      expect.objectContaining({ missing: [{ name: '实现说明', glob: '*.md' }] }),
     );
   });
 

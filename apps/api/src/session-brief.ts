@@ -1,5 +1,6 @@
 import { readdirSync, statSync } from 'node:fs';
 import path from 'node:path';
+import { describeOutputSpecs, type OutputSpec } from './artifacts';
 
 /** Upstream node directory mounted read-only for the harness. */
 export interface BriefUpstreamInput {
@@ -52,6 +53,7 @@ export interface SessionBrief {
   roleCard: BriefRoleCard | null;
   upstream: BriefUpstream[];
   outputs: string | null;
+  artifactSpecs: OutputSpec[];
   sandbox: SessionSandbox;
   task: string;
 }
@@ -128,6 +130,7 @@ export interface BuildSessionBriefInput {
   roleCard: BriefRoleCard | null;
   upstream: BriefUpstreamInput[];
   outputs: string | null;
+  artifactSpecs: OutputSpec[];
   task: string | null;
 }
 
@@ -150,6 +153,7 @@ export function buildSessionBrief(input: BuildSessionBriefInput): SessionBrief {
     roleCard: input.roleCard,
     upstream,
     outputs: input.outputs?.trim() || null,
+    artifactSpecs: input.artifactSpecs,
     sandbox: {
       network: 'enabled',
       writable: [HARNESS_WORK_DIR],
@@ -199,7 +203,18 @@ export function renderSessionBriefPrompt(brief: SessionBrief): string {
   lines.push('');
 
   lines.push('## 输出声明');
-  lines.push(`- 输出声明：${brief.outputs ?? '未声明'}`);
+  lines.push(`- 输出说明：${brief.outputs ?? '未声明'}`);
+  const requiredSpecs = brief.artifactSpecs.filter((spec) => spec.required);
+  const optionalSpecs = brief.artifactSpecs.filter((spec) => !spec.required);
+  lines.push(
+    requiredSpecs.length
+      ? `- 必需交付物：${describeOutputSpecs(requiredSpecs)}`
+      : '- 必需交付物：无',
+  );
+  if (optionalSpecs.length) {
+    lines.push(`- 可选交付物：${describeOutputSpecs(optionalSpecs)}`);
+  }
+  lines.push('- 必需交付物缺失时节点不能完成；交付物写在 /work 下。');
   lines.push('');
 
   lines.push('## 沙箱策略');

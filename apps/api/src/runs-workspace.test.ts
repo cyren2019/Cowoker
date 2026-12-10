@@ -1,6 +1,9 @@
-import { ConflictException } from '@nestjs/common';
-import { describe, expect, it, vi } from 'vitest';
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+import { BadRequestException, ConflictException } from '@nestjs/common';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { applyEvent, createRun } from './engine';
+import { nodeDirectory, projectDirectory } from './paths';
 import { RunService } from './runs';
 import type { WorkspaceContainers } from './workspace-runtime';
 
@@ -11,12 +14,17 @@ const account = {
   isAdmin: false,
 };
 
-const pipeline = {
-  nodes: [{ id: 'H', type: 'human', deps: [], assigneeId: 'account-1' }],
-};
+function graph(node: Record<string, unknown> = {}) {
+  return {
+    nodes: [{ id: 'H', type: 'human', deps: [], assigneeId: 'account-1', ...node }],
+  };
+}
 
-function runRecord(status: 'running' | 'paused' = 'running') {
-  const pipelineGraph = pipeline as any;
+function runRecord(
+  status: 'running' | 'paused' = 'running',
+  node: Record<string, unknown> = {},
+) {
+  const pipelineGraph = graph(node) as any;
   let state = createRun({ runId: 'run-1', projectId: 'p1', pipeline: pipelineGraph });
   state = applyEvent(state, { id: 'start-H', type: 'node.start', nodeId: 'H' });
   if (status === 'paused') {
@@ -35,6 +43,14 @@ function runRecord(status: 'running' | 'paused' = 'running') {
   };
 }
 
+beforeEach(() => {
+  rmSync(projectDirectory('p1'), { recursive: true, force: true });
+});
+
+afterEach(() => {
+  rmSync(projectDirectory('p1'), { recursive: true, force: true });
+});
+
 function setup(
   initial = runRecord(),
   changes: { hasBaseline: boolean; files: string[]; capturedAt: string | null } = {
@@ -42,6 +58,7 @@ function setup(
     files: [],
     capturedAt: '2026-12-10T00:00:00.000Z',
   },
+  roleCardSpecs: unknown[] = [],
 ) {
   let current = initial;
   const client = {
@@ -65,6 +82,9 @@ function setup(
     connect: vi.fn(async () => client),
     query: vi.fn(async (sql: string) => {
       if (sql.includes('from runs where id')) return { rows: [current] };
+      if (sql.includes('select artifact_specs from role_card_versions')) {
+        return { rows: [{ artifact_specs: roleCardSpecs }] };
+      }
       return { rows: [] };
     }),
   };
@@ -206,6 +226,103 @@ describe('human submit checks the shared directory baseline', () => {
       'p1/H',
       expect.objectContaining({ error: expect.stringContaining('扫描上限') }),
     );
+  });
+});
+
+describe('human submit checks output declarations', () => {
+  it('rejects the submit when a required output is missing', async () => {
+    const { service, workspaces } = setup(
+      runRecord('running', {
+        artifactSpecs: [{ name: '报告', glob: 'report.md', required: true }],
+      }),
+    );
+
+    const error = await service
+      .humanAction(account, 'run-1', 'H', 'submit', 'done')
+      .catch((caught) => caught);
+
+    expect(error).toBeInstanceOf(BadRequestException);
+    expect(error.getResponse()).toMatchObject({
+      missing: [{ name: '报告', glob: 'report.md' }],
+    });
+    expect(workspaces.stop).not.toHaveBeenCalled();
+  });
+
+  it('submits once the required output exists', async () => {
+    const nodeDir = nodeDirectory('p1', 'H');
+    mkdirSync(nodeDir, { recursive: true });
+    writeFileSync(path.join(nodeDir, 'report.md'), 'ok');
+    const { service } = setup(
+      runRecord('running', {
+        artifactSpecs: [{ name: '报告', glob: '*.md', required: true }],
+      }),
+    );
+
+    const result = await service.humanAction(account, 'run-1', 'H', 'submit', 'done');
+
+    expect(result.state.nodes.H.status).toBe('done');
+  });
+
+  it('allows a text-only submit when no output is required', async () => {
+    const { service } = setup(
+      runRecord('running', {
+        artifactSpecs: [{ name: '截图', glob: '*.png', required: false }],
+      }),
+    );
+
+    const result = await service.humanAction(
+      account,
+      'run-1',
+      'H',
+      'submit',
+      '结论：本轮不需要文件产物',
+    );
+
+    expect(result.state.nodes.H.status).toBe('done');
+  });
+
+  it('honours the spec-named outputs declaration on a node', async () => {
+    const { service } = setup(
+      runRecord('running', {
+        outputs: [{ name: '报告', glob: '*.md', required: true }],
+      }),
+    );
+
+    await expect(
+      service.humanAction(account, 'run-1', 'H', 'submit', 'done'),
+    ).rejects.toThrow(/缺少必需输出/);
+  });
+
+  it('requires a text conclusion when no output is required', async () => {
+    const { service } = setup(runRecord('running', { artifactSpecs: [] }));
+
+    await expect(
+      service.humanAction(account, 'run-1', 'H', 'submit'),
+    ).rejects.toThrow(/文字结论/);
+  });
+
+  it('uses the bound role card declaration by default', async () => {
+    const { service } = setup(
+      runRecord('running', { roleCardVersionId: 'version-1' }),
+      undefined,
+      [{ name: '角色卡报告', glob: '*.md', required: true }],
+    );
+
+    await expect(
+      service.humanAction(account, 'run-1', 'H', 'submit', 'done'),
+    ).rejects.toThrow(/缺少必需输出/);
+  });
+
+  it('lets the node override the role card declaration', async () => {
+    const { service } = setup(
+      runRecord('running', { roleCardVersionId: 'version-1', artifactSpecs: [] }),
+      undefined,
+      [{ name: '角色卡报告', glob: '*.md', required: true }],
+    );
+
+    const result = await service.humanAction(account, 'run-1', 'H', 'submit', 'done');
+
+    expect(result.state.nodes.H.status).toBe('done');
   });
 });
 

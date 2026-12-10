@@ -43,6 +43,10 @@ describe('buildSessionBrief', () => {
         outputs: '代码与验证说明',
       },
       outputs: '实现说明.md',
+      artifactSpecs: [
+        { name: '实现说明', glob: '*.md', required: true },
+        { name: '截图', glob: 'shots/*.png', required: false },
+      ],
       upstream: [{ nodeId: 'plan', dir: upstream }],
     });
 
@@ -57,6 +61,10 @@ describe('buildSessionBrief', () => {
       provider: 'deepseek',
       roleCard: { versionId: 'role-dev-v1', name: '研发工程师', version: 1 },
       outputs: '实现说明.md',
+      artifactSpecs: [
+        { name: '实现说明', glob: '*.md', required: true },
+        { name: '截图', glob: 'shots/*.png', required: false },
+      ],
       sandbox: {
         network: 'enabled',
         writable: ['/work'],
@@ -97,6 +105,10 @@ describe('buildSessionBrief', () => {
         outputs: '代码与验证说明',
       },
       outputs: '实现说明.md',
+      artifactSpecs: [
+        { name: '实现说明', glob: '*.md', required: true },
+        { name: '截图', glob: 'shots/*.png', required: false },
+      ],
       upstream: [],
     });
 
@@ -106,7 +118,10 @@ describe('buildSessionBrief', () => {
     expect(prompt).toContain('运行：run-1 · 轮次 2 · 尝试 1');
     expect(prompt).toContain('角色卡：研发工程师 v1');
     expect(prompt).toContain('上游产物：无');
-    expect(prompt).toContain('输出声明：实现说明.md');
+    expect(prompt).toContain('输出说明：实现说明.md');
+    expect(prompt).toContain('必需交付物：实现说明（*.md）');
+    expect(prompt).toContain('可选交付物：截图（shots/*.png）');
+    expect(prompt).toContain('必需交付物缺失时节点不能完成');
     expect(prompt).toContain('沙箱策略');
     expect(prompt).toContain('/work 可写');
     expect(prompt).toContain('实现功能。');
@@ -125,13 +140,15 @@ describe('buildSessionBrief', () => {
       task: null,
       roleCard: null,
       outputs: null,
+      artifactSpecs: [],
       upstream: [{ nodeId: 'missing', dir: path.join(tempDir(), 'absent') }],
     });
 
     expect(brief.upstream[0].files).toEqual([]);
     const prompt = renderSessionBriefPrompt(brief);
     expect(prompt).toContain('角色卡：未绑定');
-    expect(prompt).toContain('输出声明：未声明');
+    expect(prompt).toContain('输出说明：未声明');
+    expect(prompt).toContain('必需交付物：无');
     expect(prompt).toContain('上游产物：无');
     expect(prompt).toContain('完成本节点任务');
   });

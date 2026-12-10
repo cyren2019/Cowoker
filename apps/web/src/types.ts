@@ -35,6 +35,12 @@ export interface Project {
   members?: Member[];
 }
 
+export interface OutputSpec {
+  name: string;
+  glob: string;
+  required: boolean;
+}
+
 export interface RoleCardVersion {
   id: string;
   version: number;
@@ -42,6 +48,7 @@ export interface RoleCardVersion {
   process: string;
   inputs: string;
   outputs: string;
+  artifactSpecs: OutputSpec[];
   agentProfile: {
     harness?: string;
     model?: string;
@@ -69,6 +76,8 @@ export interface GraphNode {
   roleCardVersionId?: string | null;
   assigneeId?: string | null;
   deadline?: string | null;
+  /** Node-level override of the role card's output declaration. */
+  artifactSpecs?: OutputSpec[];
   [key: string]: unknown;
 }
 

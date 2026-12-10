@@ -29,6 +29,14 @@ import {
   type AgentRuntime,
   type UsageRecord,
 } from './agent-runtime';
+import {
+  describeOutputSpecs,
+  missingRequiredArtifacts,
+  nodeArtifactSpecs,
+  parseOutputSpecs,
+  resolveArtifactSpecs,
+  type OutputSpec,
+} from './artifacts';
 import { AuditService } from './audit';
 import { recordAuditSafely } from './audit-sink';
 import type { Account } from './auth';
@@ -610,6 +618,27 @@ export class RunService {
         throw new BadRequestException('节点当前不可提交');
       }
 
+      const artifactSpecs = await this.artifactSpecsFor(graphNode);
+      let missingSpecs: OutputSpec[];
+      try {
+        missingSpecs = missingRequiredArtifacts(
+          nodeDirectory(run.project_id, nodeId),
+          artifactSpecs,
+        );
+      } catch (error) {
+        throw new BadRequestException(`无法检查输出声明：${errorMessage(error)}`);
+      }
+      if (missingSpecs.length) {
+        throw new BadRequestException({
+          message: `缺少必需输出：${describeOutputSpecs(missingSpecs)}`,
+          missing: missingSpecs.map((spec) => ({ name: spec.name, glob: spec.glob })),
+        });
+      }
+      // §4.3: with no required output, the text conclusion is the completion evidence.
+      if (!artifactSpecs.some((spec) => spec.required) && !note.trim()) {
+        throw new BadRequestException('该节点没有必需输出，请填写文字结论后再提交');
+      }
+
       // ADR-0007: list shared-directory files changed since this member opened
       // a workspace and let them confirm; concurrent edits are not an error.
       const sharedChanges = await this.sharedChangesFor(account, run.project_id, nodeId);
@@ -660,6 +689,19 @@ export class RunService {
       await this.stopWorkspace(run.project_id, nodeId, 'submitted');
     }
     return { state };
+  }
+
+  /** Node override wins; otherwise the bound role card version's declaration. */
+  private async artifactSpecsFor(graphNode: GraphNode): Promise<OutputSpec[]> {
+    const override = nodeArtifactSpecs(graphNode);
+    if (override !== undefined) return override;
+    const versionId = graphNode.roleCardVersionId;
+    if (typeof versionId !== 'string' || !versionId) return [];
+    const { rows } = await this.pool.query(
+      'select artifact_specs from role_card_versions where id = $1',
+      [versionId],
+    );
+    return parseOutputSpecs(rows[0]?.artifact_specs ?? []);
   }
 
   /** A scan failure is advisory: never block the submit on it. */
@@ -993,6 +1035,7 @@ export class RunCoordinator implements OnApplicationBootstrap, OnModuleDestroy {
           ? agentProfile.prompt.trim()
           : null,
       outputs: declaredOutputs(graphNode, roleCard),
+      artifactSpecs: resolveArtifactSpecs(nodeArtifactSpecs(graphNode), roleCard?.artifactSpecs),
     };
   }
 
@@ -1003,7 +1046,7 @@ export class RunCoordinator implements OnApplicationBootstrap, OnModuleDestroy {
 
     const { rows } = await this.pool.query(
       `select v.id as version_id, v.card_id, v.version, v.goal, v.process,
-              v.inputs, v.outputs, v.agent_profile, c.name
+              v.inputs, v.outputs, v.artifact_specs, v.agent_profile, c.name
          from role_card_versions v
          join role_cards c on c.id = v.card_id
         where v.id = $1`,
@@ -1020,6 +1063,7 @@ export class RunCoordinator implements OnApplicationBootstrap, OnModuleDestroy {
       process: row.process ?? '',
       inputs: row.inputs ?? '',
       outputs: row.outputs ?? '',
+      artifactSpecs: parseOutputSpecs(row.artifact_specs),
       agentProfile:
         row.agent_profile && typeof row.agent_profile === 'object'
           ? row.agent_profile
@@ -1092,6 +1136,14 @@ function declaredOutputs(
   const nodeOutputs = graphNode?.outputs;
   if (typeof nodeOutputs === 'string' && nodeOutputs.trim()) return nodeOutputs.trim();
   if (Array.isArray(nodeOutputs)) {
+    const names = nodeOutputs
+      .map((item) =>
+        item && typeof item === 'object' && typeof (item as { name?: unknown }).name === 'string'
+          ? (item as { name: string }).name.trim()
+          : '',
+      )
+      .filter(Boolean);
+    if (names.length) return names.join('、');
     const joined = nodeOutputs.filter((item): item is string => typeof item === 'string');
     if (joined.length) return joined.join('、');
   }

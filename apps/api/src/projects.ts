@@ -17,6 +17,11 @@ import {
 import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { Pool } from 'pg';
+import {
+  ArtifactSpecError,
+  validateOutputSpecs,
+  type OutputSpec,
+} from './artifacts';
 import { AuditService } from './audit';
 import type { Account } from './auth';
 import { PG_POOL } from './db';
@@ -32,6 +37,8 @@ export interface GraphNode {
   roleCardVersionId?: string | null;
   assigneeId?: string | null;
   deadline?: string | null;
+  /** Node-level instance override of the role card's output declaration. */
+  artifactSpecs?: OutputSpec[];
   [key: string]: unknown;
 }
 
@@ -55,6 +62,27 @@ export function validateGraph(input: unknown): Graph {
     if (ids.has(node.id)) throw new BadRequestException(`节点 id 重复：${node.id}`);
     if (!NODE_TYPES.has(node.type)) throw new BadRequestException(`未知节点类型：${node.type}`);
     ids.add(node.id);
+  }
+
+  for (const node of graph.nodes) {
+    try {
+      if (node.artifactSpecs !== undefined) {
+        node.artifactSpecs = validateOutputSpecs(node.artifactSpecs);
+      }
+      // The spec names the node-level declaration `outputs`; a string or
+      // string[] there remains the natural-language description.
+      if (
+        Array.isArray(node.outputs) &&
+        node.outputs.some((item) => item && typeof item === 'object')
+      ) {
+        node.outputs = validateOutputSpecs(node.outputs);
+      }
+    } catch (error) {
+      if (error instanceof ArtifactSpecError) {
+        throw new BadRequestException(`节点 ${node.id} 输出声明非法：${error.message}`);
+      }
+      throw error;
+    }
   }
 
   for (const node of graph.nodes) {
