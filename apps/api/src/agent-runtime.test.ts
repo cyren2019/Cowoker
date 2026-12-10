@@ -3,6 +3,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
@@ -373,6 +374,16 @@ describe('ContainerAgentRuntime', () => {
         { nodeId: 'draft', dir: path.join(dataRoot, 'projects/p1/nodes/draft') },
       ],
     });
+    mkdirSync(path.join(input.nodeDir, '.pi'), { recursive: true });
+    for (const name of [
+      'AGENTS.override.md',
+      'AGENTS.md',
+      'AGENTS.MD',
+      'CLAUDE.md',
+      'CLAUDE.MD',
+    ]) {
+      writeFileSync(path.join(input.nodeDir, name), 'project context', 'utf8');
+    }
 
     const outcome = await runtime.execute(input);
 
@@ -424,6 +435,33 @@ describe('ContainerAgentRuntime', () => {
       PI_SKIP_VERSION_CHECK: '1',
     });
     expect(runner.removed).toEqual(['c1']);
+  });
+
+  it('does not create placeholder context files when the node has no project config', async () => {
+    const runner = new FakeContainerRunner();
+    runner.waitImpl = async (id) => {
+      runner.writeResult(id, { ok: true, stopReason: 'end_turn', sessionId: 'session-1' });
+      return { exitCode: 0 };
+    };
+    const runtime = runtimeWith(runner);
+    const input = execution();
+
+    const outcome = await runtime.execute(input);
+
+    expect(outcome.ok).toBe(true);
+    for (const name of [
+      '.pi',
+      'AGENTS.override.md',
+      'AGENTS.md',
+      'AGENTS.MD',
+      'CLAUDE.md',
+      'CLAUDE.MD',
+    ]) {
+      expect(readdirSync(input.nodeDir)).not.toContain(name);
+    }
+    const targets = (runner.specs[0].mounts ?? []).map((mount) => mount.target);
+    expect(targets).not.toContain('/work/.pi');
+    expect(targets).not.toContain('/work/AGENTS.md');
   });
 
   it('writes the pi config and the session brief into the mounted directories', async () => {

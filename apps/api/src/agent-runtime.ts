@@ -5,6 +5,7 @@ import {
   mkdirSync,
   readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import path from 'node:path';
@@ -13,6 +14,7 @@ import {
   COWOKER_LABELS,
   HARNESS_CONTAINER_KIND,
   stopFailureAction,
+  type ContainerMount,
   type ContainerRunner,
   type ContainerSpec,
 } from './container-runner';
@@ -533,6 +535,45 @@ export class ContainerAgentRuntime implements AgentRuntime {
     }
   }
 
+  /**
+   * Mask only project config that actually exists. Mounting an empty file over
+   * a missing target makes Docker create a zero-byte file in the node
+   * directory, which would otherwise pollute the agent's workspace.
+   */
+  private projectConfigMasks(
+    nodeDir: string,
+    mask: { emptyDir: string; emptyFile: string },
+  ): ContainerMount[] {
+    const masks: ContainerMount[] = [];
+
+    try {
+      const piStat = statSync(path.join(nodeDir, '.pi'));
+      masks.push({
+        source: this.hostPath(piStat.isDirectory() ? mask.emptyDir : mask.emptyFile),
+        target: `${HARNESS_WORK_DIR}/.pi`,
+        readOnly: true,
+      });
+    } catch {
+      // No project .pi/ in this node directory.
+    }
+
+    for (const target of MASKED_CONTEXT_FILES) {
+      const file = path.join(nodeDir, path.posix.basename(target));
+      try {
+        if (!statSync(file).isFile()) continue;
+      } catch {
+        continue;
+      }
+      masks.push({
+        source: this.hostPath(mask.emptyFile),
+        target,
+        readOnly: true,
+      });
+    }
+
+    return masks;
+  }
+
   private containerSpec(
     execution: AgentExecution,
     paths: {
@@ -541,11 +582,7 @@ export class ContainerAgentRuntime implements AgentRuntime {
       mask: { emptyDir: string; emptyFile: string };
     },
   ): ContainerSpec {
-    const contextMasks = MASKED_CONTEXT_FILES.map((target) => ({
-      source: this.hostPath(paths.mask.emptyFile),
-      target,
-      readOnly: true,
-    }));
+    const projectConfigMasks = this.projectConfigMasks(execution.nodeDir, paths.mask);
 
     return {
       image: this.image,
@@ -568,12 +605,7 @@ export class ContainerAgentRuntime implements AgentRuntime {
       },
       mounts: [
         { source: this.hostPath(execution.nodeDir), target: HARNESS_WORK_DIR },
-        {
-          source: this.hostPath(paths.mask.emptyDir),
-          target: `${HARNESS_WORK_DIR}/.pi`,
-          readOnly: true,
-        },
-        ...contextMasks,
+        ...projectConfigMasks,
         { source: this.hostPath(paths.agentDir), target: HARNESS_AGENT_DIR },
         { source: this.hostPath(paths.controlDir), target: HARNESS_CONTROL_DIR },
         {
