@@ -90,7 +90,8 @@ scripts         端到端冒烟脚本
 
 待续（按实施计划）：
 
-- 真实 Claude Code ACP harness、预认证配置隔离、session brief/transcript
+- 真实 pi（`1.9.0`）ACP harness、预认证配置隔离、session brief/transcript
+- 项目级模型凭据：按项目 + provider 加密存储，项目负责人/系统管理员只写不读
 - 每节点 code-server 与同源反代、共享目录冲突检测
 - 角色授予、代理角色、完整节点级权限矩阵（M3）
 - 人工/智能体节点的输出 glob 检查（artifactSpecs）

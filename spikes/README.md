@@ -10,6 +10,7 @@ M0 只回答“架构是否成立”，不追求可用产品。四个 spike 各�
 | 02 | 每节点 code-server | **PASS（有约束）**，见 [02-code-server/RESULT.md](02-code-server/RESULT.md) |
 | 03 | 运行状态机与恢复 | **PASS**：纯逻辑 13/13 + Postgres 5/5，见 [03-engine/RESULT.md](03-engine/RESULT.md) |
 | 04 | 工具插件执行器 | **PASS 6/6**，见 [04-plugin/RESULT.md](04-plugin/RESULT.md) |
+| 05 | pi ACP 接入与配置隔离 | **PASS（有约束）**：DeepSeek Flash 跑通 prompt/工具/cancel/usage；容器挂载待验证，见 [05-pi/RESULT.md](05-pi/RESULT.md) |
 
 ## 环境事实
 

@@ -55,8 +55,9 @@
 - 本地账号登录与会话。
 - 项目 CRUD；流水线画布（人工/智能体两类节点）；角色卡手工 CRUD 与版本；角色授予；人工节点派工。
 - 运行引擎：流水线版本快照、依赖门控、运行/节点状态、单活跃运行。reducer 参考 `spikes/03-engine`；Postgres 乐观并发与事件重放已验证。
-- 智能体节点：Claude Code ACP、session brief、transcript、输出 glob 检查。
+- 智能体节点：pi `1.9.0` 经 svkozak `pi-acp`（ACP）、session brief、transcript、输出 glob 检查；配置隔离按 ADR-0009/0010。
 - Harness 认证预检与配置隔离：预认证的 per-harness config dir，禁用宿主 hooks；节点启动前探测一次。
+- 项目级 harness 凭据：按项目 + provider 加密存储，项目负责人/系统管理员只写不读；会话注入临时 `auth.json`；审计（较原计划 +2–4 人日）。
 - 人工节点：每节点 code-server、同源反代、工作区、开始处理/提交、输出检查；共享目录保存后冲突检测。
 - 审计：状态变更、派工、提交。
 
@@ -146,9 +147,10 @@
 4. **共享目录锁**：M0 结论决定是“保存后检测”还是“前置文件服务”。
 5. **原型复用**：确认只复用 UX，不在 `index.html` 上继续开发。
 6. **DSH 适配器**：M0 探测后决定是否进 v1 验收。
-7. **Harness 配置隔离**：预认证 config dir 如何注入（镜像内登录、挂载、密钥），M1 前定。
+7. **Harness 配置隔离**：已定 `PI_CODING_AGENT_DIR` + 包装器关闭扩展/上下文 + 容器空挂载兜底（ADR-0009/0010）；spike 05 验证中。
 8. **HTTP 产物鉴权**：签名 URL 还是平台代理下载，M2 前定。
 9. **code-server 同源反代与共享目录冲突检测**：反代路径/WebSocket 方案、保存后检测还是文件服务，M1 前定。
+10. **项目级 harness 凭据（已定）**：按项目 + provider 加密存储，项目负责人/系统管理员只写不读；见 ADR-0011。
 
 ## 8. 第一周清单
 
