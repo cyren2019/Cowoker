@@ -14,6 +14,9 @@
     "dev:api": "node scripts/dev-api.mjs",
     "dev:web": "npm --workspace @cowoker/web run dev",
     "smoke": "node scripts/smoke-m1.mjs",
+    "recovery": "node scripts/recovery-test.mjs",
+    "e2e:real": "node scripts/e2e-real.mjs",
+    "member:create": "node scripts/create-member.mjs",
     "build:harness": "docker build -t cowoker/harness-pi:1.9.0 infra/harness",
     "up": "docker compose -f infra/docker-compose.yml up --build",
     "down": "docker compose -f infra/docker-compose.yml down"

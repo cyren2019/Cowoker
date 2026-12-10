@@ -689,6 +689,11 @@ export class RunService {
         throw new BadRequestException(`无法检查输出声明：${errorMessage(error)}`);
       }
       if (missingSpecs.length) {
+        await this.audit.record(account, 'run.node.submitRejected', runId, {
+          nodeId,
+          reason: 'missing-artifacts',
+          missing: missingSpecs.map((spec) => ({ name: spec.name, glob: spec.glob })),
+        });
         throw new BadRequestException({
           message: `缺少必需输出：${describeOutputSpecs(missingSpecs)}`,
           missing: missingSpecs.map((spec) => ({ name: spec.name, glob: spec.glob })),
@@ -696,6 +701,10 @@ export class RunService {
       }
       // §4.3: with no required output, the text conclusion is the completion evidence.
       if (!artifactSpecs.some((spec) => spec.required) && !note.trim()) {
+        await this.audit.record(account, 'run.node.submitRejected', runId, {
+          nodeId,
+          reason: 'missing-note',
+        });
         throw new BadRequestException('该节点没有必需输出，请填写文字结论后再提交');
       }
 

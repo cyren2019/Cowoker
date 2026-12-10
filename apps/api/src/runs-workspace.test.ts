@@ -231,7 +231,7 @@ describe('human submit checks the shared directory baseline', () => {
 
 describe('human submit checks output declarations', () => {
   it('rejects the submit when a required output is missing', async () => {
-    const { service, workspaces } = setup(
+    const { service, workspaces, audit } = setup(
       runRecord('running', {
         artifactSpecs: [{ name: '报告', glob: 'report.md', required: true }],
       }),
@@ -246,6 +246,11 @@ describe('human submit checks output declarations', () => {
       missing: [{ name: '报告', glob: 'report.md' }],
     });
     expect(workspaces.stop).not.toHaveBeenCalled();
+    expect(audit.record).toHaveBeenCalledWith(account, 'run.node.submitRejected', 'run-1', {
+      nodeId: 'H',
+      reason: 'missing-artifacts',
+      missing: [{ name: '报告', glob: 'report.md' }],
+    });
   });
 
   it('submits once the required output exists', async () => {

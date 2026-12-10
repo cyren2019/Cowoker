@@ -4,7 +4,7 @@
 
 当前仓库处于 **M1（骨架与最小闭环）**：登录/会话、项目与成员、流水线画布、角色卡版本、带事件溯源的运行状态机、真实 pi（`1.9.0`）ACP harness 与标签化容器运行时、宽限取消与并发排队、项目级模型凭据、节点工作区文件与 code-server 工作区、项目共享目录与提交前冲突确认、输出声明校验、会话 transcript 与用量、审计与 Docker Compose 已打通。暂停/恢复与退回裁决 UI、完整权限矩阵仍在后续迭代（见文末）。
 
-- 设计文档：[v1 规格](docs/product/v1-spec.md) · [实施计划](docs/product/v1-implementation-plan.md) · [术语表](GLOSSARY.md)
+- 设计文档：[v1 规格](docs/product/v1-spec.md) · [实施计划](docs/product/v1-implementation-plan.md) · [M1 出口检查表](docs/product/m1-acceptance.md) · [术语表](GLOSSARY.md)
 - 关键决策：[ADR](docs/adr/)
 
 ## 容器快速启动
@@ -130,17 +130,37 @@ ADMIN_PASSWORD=<与 API 一致> npm run smoke
 
 `npm run check` 由 `.githooks/pre-commit` 在提交前执行；新克隆后运行一次 `git config core.hooksPath .githooks`。
 
-冒烟覆盖 **agent → 人工 → agent** 完整闭环：未登录拒绝、登录/会话、项目与流水线、环校验、单活跃运行、模型凭据只写不读与 provider 校验、根 agent 自动执行、人工开始/提交、第二个 agent 自动执行、工作区读写与越权/越界拒绝、通用事件白名单、登录限流、运行完成与事件完整性、用量与 transcript 查询接口。冒烟使用 `AGENT_RUNTIME=fake`（必须非生产），**不依赖真实模型凭据或 harness 镜像**。
+冒烟覆盖 **agent → 人工 → agent** 完整闭环：未登录拒绝、登录/会话、项目与流水线、环校验、单活跃运行、模型凭据只写不读与 provider 校验、根 agent 自动执行、人工开始/提交、第二个 agent 自动执行、工作区读写与越权/越界拒绝、通用事件白名单、取消运行与单活跃释放、登录限流、运行完成与事件完整性、用量与 transcript 查询接口。冒烟使用 `AGENT_RUNTIME=fake`（必须非生产），**不依赖真实模型凭据或 harness 镜像**。
 
-重启恢复另有一项验证：临时在环境里设 `FAKE_HARNESS_DELAY_MS=10000` 重建 api，然后
+重启恢复验证：临时在环境里设 `FAKE_HARNESS_DELAY_MS=10000` 重建 api，然后
 
 ```bash
 ADMIN_PASSWORD=... \
 RESTART_CMD="wsl -d Ubuntu-26.04 -- docker restart infra-api-1" \
-node scripts/recovery-test.mjs
+npm run recovery
 ```
 
 它会在智能体节点运行中重启 API，检查 `node.fail → node.retry → node.start` 与运行继续完成。验证后移除该环境变量并重建 api。
+
+## M1 验收
+
+[出口检查表](docs/product/m1-acceptance.md) 把 #9 的五条验收标准映射到可执行证据。真实 pi 验收（没有凭据时无法在自动化里替代）：
+
+```bash
+npm run build:harness
+ADMIN_PASSWORD=... E2E_CREDENTIAL=<项目模型凭据> E2E_MODEL=deepseek/deepseek-flash \
+PEER_USER=<第二成员> PEER_PASSWORD=<第二成员密码> \
+API_BASE=http://127.0.0.1:8080/api npm run e2e:real
+```
+
+`scripts/e2e-real.mjs` 先做前置检查：无凭据的真实智能体节点必须是可读的预检失败（fake 模式下会拒绝运行，避免把假产出当验收）。通过后覆盖：真实 agent → 人工（打开 code-server 并在容器内写入计划）→ 真实 agent、缺必需输出、取消、共享目录冲突（第二成员修改 → 提交 409 → 确认后完成）。`E2E_CREDENTIAL` 不会打印。共享冲突必须由 `PEER_USER`/`PEER_PASSWORD` 的第二个成员产生；未设置时该项计 FAIL。code-server 写入失败同样计 FAIL，文件 API 只用于让后续检查继续。
+
+第二个成员在 M3 账号管理之前用辅助脚本预置（密码走环境变量）：
+
+```bash
+DATABASE_URL=postgres://cowoker:<POSTGRES_PASSWORD>@127.0.0.1:5433/cowoker \
+MEMBER_PASSWORD=<至少 8 位> npm run member:create -- e2e-peer
+```
 
 ## 目录
 
@@ -150,7 +170,7 @@ apps/web        React + Vite + React Flow 前端
 infra           Docker Compose、环境变量示例、nginx 反代、pi harness 镜像
 docs            规格、实施计划、ADR
 spikes          M0 技术验证（ACP、code-server、状态机、插件执行器）
-scripts         端到端冒烟脚本
+scripts         端到端冒烟、真实模式验收与恢复脚本（lib/ 为共享客户端）
 ```
 
 ## M1 已完成 / 待续
@@ -159,7 +179,7 @@ scripts         端到端冒烟脚本
 
 - 本地账号登录、服务端会话、登录限流与认证审计
 - 项目 CRUD、成员邀请、流水线草稿与图校验、角色卡及版本
-- 流水线版本快照、单活跃运行、事件溯源 + Postgres 乐观并发
+- 流水线版本快照（图未变时复用当前版本，变才建新版本）、单活跃运行、事件溯源 + Postgres 乐观并发
 - 运行/节点状态机、依赖门控、分支跳过与汇聚、退回轮次
 - AgentRuntime 端口：智能体节点只经端口执行；`AGENT_RUNTIME=fake` 供测试与本地演示，默认走容器运行时
 - 标签化 ContainerRunner：按运行/节点标签启动、停止、列出容器，启动时清理孤儿容器并写审计
@@ -175,9 +195,11 @@ scripts         端到端冒烟脚本
 - 项目共享目录：创建即建目录、工作区 rw/智能体 ro 挂载、成员平台文本 API 与写审计、打开工作区记基线、提交前列出变化文件并确认（审计），扫描忽略 `.cowoker/`
 - 输出声明：角色卡版本声明必需/可选交付物，节点可实例覆盖（节点字段 `outputs`，也可用 `artifactSpecs`）；人工提交与智能体结束按必需 glob 检查，缺失不能完成；没有必需输出时必须填写文字结论；glob 相对节点目录，`*` 不跨目录、`**` 跨目录、区分大小写、不跟随符号链接；角色卡界面可新增版本并编辑输出声明
 - 运行/系统事件审计、容器化部署与健康检查
+- M1 验收：真实 pi 模式 agent → 人工（code-server）→ agent 脚本、fake 冒烟扩展取消路径、重启恢复脚本、[出口检查表](docs/product/m1-acceptance.md)
 
 待续（按实施计划）：
 
+- 真实 pi + DeepSeek 环境执行 M1 出口演示（脚本已就绪，需项目凭据与第二个成员）
 - 角色授予、代理角色、完整节点级权限矩阵（M3）
 - 暂停/恢复/取消/退回裁决的 UI、看板、记忆、工具插件
 - 镜像基于锁文件的可复现构建（M5）

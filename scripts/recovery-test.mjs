@@ -1,56 +1,32 @@
 #!/usr/bin/env node
 // 重启恢复验证：智能体节点运行中重启 API，恢复后应重排并继续完成。
-// 用法：FAKE_HARNESS_DELAY_MS=10000 重启 API 后，
+// fake 模式用法：FAKE_HARNESS_DELAY_MS=10000 重启 API 后，
 //   ADMIN_PASSWORD=... RESTART_CMD="wsl -d Ubuntu-26.04 -- docker restart infra-api-1" \
-//   API_BASE=http://127.0.0.1:8080/api node scripts/recovery-test.mjs
+//   API_BASE=http://127.0.0.1:8080/api npm run recovery
+// 真实 pi 模式再加 RECOVERY_CREDENTIAL（项目模型凭据，不会打印）与可选
+//   RECOVERY_MODEL；脚本会建角色卡并给智能体节点绑定输出声明。
 import { execSync } from 'node:child_process';
+import { createApiClient, createChecker, isOk, sleep } from './lib/api.mjs';
 
 const BASE = process.env.API_BASE ?? 'http://127.0.0.1:3001/api';
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD;
+const RECOVERY_CREDENTIAL = process.env.RECOVERY_CREDENTIAL;
+const RECOVERY_MODEL = process.env.RECOVERY_MODEL ?? 'deepseek/deepseek-flash';
 if (!ADMIN_PASSWORD) {
   console.error('请设置 ADMIN_PASSWORD');
   process.exit(1);
 }
 
-let cookie = '';
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
-async function request(method, path, body) {
-  const headers = {};
-  if (body !== undefined) headers['content-type'] = 'application/json';
-  if (cookie) headers.cookie = cookie;
-  const response = await fetch(BASE + path, {
-    method,
-    headers,
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
-  const setCookies = response.headers.getSetCookie?.() ?? [];
-  if (setCookies.length) cookie = setCookies.map((item) => item.split(';')[0]).join('; ');
-  const text = await response.text();
-  let data = null;
-  try {
-    data = text ? JSON.parse(text) : null;
-  } catch {
-    data = text;
-  }
-  return { status: response.status, data };
-}
-
-let failures = 0;
-function check(condition, message) {
-  if (condition) console.log(`PASS ${message}`);
-  else {
-    failures += 1;
-    console.error(`FAIL ${message}`);
-  }
-}
+const { request } = createApiClient(BASE);
+const checker = createChecker();
+const { check } = checker;
 
 async function main() {
   const login = await request('POST', '/auth/login', {
     username: 'admin',
     password: ADMIN_PASSWORD,
   });
-  check(login.status === 201 || login.status === 200, '登录成功');
+  check(isOk(login.status), '登录成功');
   const adminId = login.data?.id;
 
   const project = await request('POST', '/projects', {
@@ -60,10 +36,40 @@ async function main() {
   const projectId = project.data?.id;
   check(Boolean(projectId), '创建项目');
 
+  // A real pi node needs a bound role card and a project credential. In fake
+  // mode both are optional, so this block only runs when a secret is supplied.
+  let roleCardVersionId;
+  if (RECOVERY_CREDENTIAL) {
+    const provider = RECOVERY_MODEL.split('/')[0];
+    const credential = await request('PUT', `/projects/${projectId}/credentials/${provider}`, {
+      secret: RECOVERY_CREDENTIAL,
+      format: 'api_key',
+    });
+    check(isOk(credential.status), `保存 ${provider} 凭据 (${credential.status})`);
+    const card = await request('POST', '/role-cards', {
+      name: `恢复验证 ${Date.now()}`,
+      goal: '完成恢复验证任务',
+      agentProfile: {
+        harness: 'pi',
+        model: RECOVERY_MODEL,
+        prompt: '写入工作目录下的 agent-output.md，第一行以 # 开头。',
+      },
+    });
+    roleCardVersionId = card.data?.version?.id;
+    check(Boolean(roleCardVersionId), `创建恢复验证角色卡 (${card.status})`);
+  }
+
   const graph = {
     nodes: [
       { id: 'plan', type: 'human', name: '需求', deps: [], assigneeId: adminId },
-      { id: 'build', type: 'agent', name: '编码', deps: ['plan'] },
+      {
+        id: 'build',
+        type: 'agent',
+        name: '编码',
+        deps: ['plan'],
+        roleCardVersionId,
+        outputs: [{ name: '交付物', glob: 'agent-output.md', required: true }],
+      },
       { id: 'review', type: 'human', name: '验收', deps: ['build'], assigneeId: adminId },
     ],
   };
@@ -124,8 +130,8 @@ async function main() {
     check(done.data?.state?.status === 'completed', '恢复后运行可继续完成');
   }
 
-  console.log(failures === 0 ? '\nRECOVERY OK' : `\nRECOVERY FAILED (${failures})`);
-  process.exit(failures === 0 ? 0 : 1);
+  console.log(checker.failures === 0 ? '\nRECOVERY OK' : `\nRECOVERY FAILED (${checker.failures})`);
+  process.exit(checker.failures === 0 ? 0 : 1);
 }
 
 main().catch((error) => {

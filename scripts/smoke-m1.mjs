@@ -1,46 +1,17 @@
 #!/usr/bin/env node
-// M1 纵向切片冒烟：登录 → 建项目 → 存流水线 → 运行 → 假 agent → 人工提交 → 工作区文件
+// M1 纵向切片冒烟：登录 → 建项目 → 存流水线 → 运行 → 假 agent → 人工提交 → 工作区文件 → 取消
+import { createApiClient, createChecker, isOk, sleep } from './lib/api.mjs';
+
 const BASE = process.env.API_BASE ?? 'http://127.0.0.1:3001/api';
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD;
 if (!ADMIN_PASSWORD) {
   console.error('请设置 ADMIN_PASSWORD（与 API 部署环境一致）后再运行冒烟。');
   process.exit(1);
 }
-let cookie = '';
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
-async function request(method, path, body, options = {}) {
-  const headers = {};
-  if (body !== undefined) headers['content-type'] = 'application/json';
-  if (options.auth !== false && cookie) headers.cookie = cookie;
-
-  const response = await fetch(BASE + path, {
-    method,
-    headers,
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
-  const setCookies = response.headers.getSetCookie?.() ?? [];
-  if (setCookies.length) cookie = setCookies.map((item) => item.split(';')[0]).join('; ');
-  const text = await response.text();
-  let data = null;
-  try {
-    data = text ? JSON.parse(text) : null;
-  } catch {
-    data = text;
-  }
-  return { status: response.status, data };
-}
-
-let failures = 0;
-function check(condition, message) {
-  if (condition) {
-    console.log(`PASS ${message}`);
-  } else {
-    failures += 1;
-    console.error(`FAIL ${message}`);
-  }
-}
+const { request } = createApiClient(BASE);
+const checker = createChecker();
+const { check } = checker;
 
 async function main() {
   const anonymous = await request('GET', '/projects', undefined, { auth: false });
@@ -52,7 +23,7 @@ async function main() {
     { username: 'admin', password: ADMIN_PASSWORD },
     { auth: false },
   );
-  check(login.status === 200 || login.status === 201, `登录成功 (${login.status})`);
+  check(isOk(login.status), `登录成功 (${login.status})`);
   check(login.data?.username === 'admin', '登录返回管理员账号');
   const adminId = login.data?.id;
 
@@ -160,7 +131,7 @@ async function main() {
         name: '编码',
         deps: ['plan'],
         position: { x: 0, y: 240 },
-        outputs: [{ name: '编码产物', glob: 'agent-output.md', required: true }],
+        outputs: [{ name: '编码交付物', glob: 'agent-output.md', required: true }],
       },
     ],
   };
@@ -179,7 +150,7 @@ async function main() {
   check(cyclic.status === 400, '环依赖被拒绝 (400)');
 
   const run = await request('POST', `/projects/${projectId}/runs`);
-  check(run.status === 201 || run.status === 200, `创建运行 (${run.status})`);
+  check(isOk(run.status), `创建运行 (${run.status})`);
   const runId = run.data?.id;
   check(run.data?.state?.nodes?.draft?.status === 'ready', '根智能体节点就绪');
 
@@ -280,6 +251,39 @@ async function main() {
   const cancelDone = await request('POST', `/runs/${runId}/nodes/build/cancel`);
   check(cancelDone.status === 400, '已完成节点不可取消 (400)');
 
+  // 取消路径：运行一开始就取消，节点进入 cancelled，再用同一项目新建运行证明单活跃约束已释放。
+  const cancelProject = await request('POST', '/projects', { name: `M1 取消 ${Date.now()}` });
+  const cancelProjectId = cancelProject.data?.id;
+  check(Boolean(cancelProjectId), '创建取消场景项目');
+  const cancelSaved = await request('PUT', `/projects/${cancelProjectId}/pipeline`, {
+    graph: {
+      nodes: [
+        {
+          id: 'work',
+          type: 'agent',
+          name: '取消节点',
+          deps: [],
+          outputs: [{ name: '交付物', glob: 'agent-output.md', required: true }],
+        },
+      ],
+    },
+  });
+  check(isOk(cancelSaved.status), `保存取消场景流水线 (${cancelSaved.status})`);
+  const cancelRun = await request('POST', `/projects/${cancelProjectId}/runs`);
+  const cancelRunId = cancelRun.data?.id;
+  check(Boolean(cancelRunId), '创建取消场景运行');
+  const cancelled = await request('POST', `/runs/${cancelRunId}/events`, { type: 'run.cancel' });
+  check(isOk(cancelled.status), `取消运行 (${cancelled.status})`);
+  const cancelledView = await request('GET', `/runs/${cancelRunId}`);
+  check(cancelledView.data?.status === 'cancelled', '运行状态 cancelled');
+  check(
+    cancelledView.data?.state?.nodes?.work?.status === 'cancelled',
+    '取消后节点状态为 cancelled',
+  );
+  const afterCancel = await request('POST', `/projects/${cancelProjectId}/runs`);
+  check(isOk(afterCancel.status), '取消后可新建运行（单活跃约束已释放）');
+  await request('POST', `/runs/${afterCancel.data?.id}/events`, { type: 'run.cancel' });
+
   const throttleUser = `throttle-${Date.now()}`;
   let lastStatus = 0;
   for (let attempt = 0; attempt < 6; attempt += 1) {
@@ -296,8 +300,8 @@ async function main() {
   const list = await request('GET', '/projects');
   check(list.data?.some((item) => item.id === projectId), '项目列表包含新项目');
 
-  console.log(failures === 0 ? '\nSMOKE OK' : `\nSMOKE FAILED (${failures})`);
-  process.exit(failures === 0 ? 0 : 1);
+  console.log(checker.failures === 0 ? '\nSMOKE OK' : `\nSMOKE FAILED (${checker.failures})`);
+  process.exit(checker.failures === 0 ? 0 : 1);
 }
 
 main().catch((error) => {
