@@ -54,7 +54,7 @@
 - Monorepo、Docker Compose、数据库迁移、管理员种子账号。
 - 本地账号登录与会话。
 - 项目 CRUD；流水线画布（人工/智能体两类节点）；角色卡手工 CRUD 与版本；角色授予；人工节点派工。
-- 运行引擎：流水线版本快照、依赖门控、运行/节点状态、单活跃运行。reducer 参考 `spikes/03-engine`；Postgres 乐观并发与事件重放已验证。
+- 运行引擎：流水线版本快照（图未变时复用当前版本，变才建新版本；#8）、依赖门控、运行/节点状态、单活跃运行。reducer 参考 `spikes/03-engine`；Postgres 乐观并发与事件重放已验证。
 - 智能体节点：pi `1.9.0` 经 svkozak `pi-acp`（ACP）、session brief、transcript、输出 glob 检查；配置隔离按 ADR-0009/0010。
 - Harness 认证预检与配置隔离：预认证的 per-harness config dir，禁用宿主 hooks；节点启动前探测一次；取消（5 秒宽限）与并发上限（全局 4 / 项目 2）在 #4 落地。
 - 项目级 harness 凭据：按项目 + provider 加密存储，项目负责人/系统管理员只写不读；会话注入临时 `auth.json`；审计（较原计划 +2–4 人日）。

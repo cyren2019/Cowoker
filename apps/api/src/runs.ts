@@ -19,7 +19,7 @@ import {
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
-import { Pool } from 'pg';
+import { Pool, type PoolClient } from 'pg';
 import {
   AgentNodeExecutor,
   resolveAgentRuntimeMode,
@@ -84,6 +84,68 @@ interface RunRecord {
   pipeline: Graph;
   created_by: string;
   created_at: string;
+}
+
+/** Order-insensitive JSON equality: a re-serialized graph is still the same graph. */
+function sameGraph(left: Graph, right: Graph): boolean {
+  return canonicalJson(left) === canonicalJson(right);
+}
+
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  if (value && typeof value === 'object') {
+    return `{${Object.keys(value)
+      .sort()
+      .filter((key) => (value as Record<string, unknown>)[key] !== undefined)
+      .map((key) => `${JSON.stringify(key)}:${canonicalJson((value as Record<string, unknown>)[key])}`)
+      .join(',')}}`;
+  }
+  return JSON.stringify(value) ?? 'null';
+}
+
+interface PipelineVersionPlan {
+  /** The row the run binds to, newly inserted or reused. */
+  id: string;
+  version: number;
+  reused: boolean;
+}
+
+/**
+ * §4.1: an unchanged graph reuses the current immutable version; only a changed
+ * graph earns a new one. Reuse matters under concurrency: two runs of the same
+ * graph must not mint two versions. The chosen row and any insert share the
+ * caller's transaction, so a failed run insert cannot leave an orphan version.
+ */
+async function resolvePipelineVersion(
+  client: PoolClient,
+  projectId: string,
+  graph: Graph,
+  accountId: string,
+): Promise<PipelineVersionPlan> {
+  const current = await client.query(
+    `select id, version, graph from pipeline_versions
+      where project_id = $1
+      order by version desc
+      limit 1`,
+    [projectId],
+  );
+  const currentRow = current.rows[0];
+  if (currentRow && sameGraph(currentRow.graph, graph)) {
+    return { id: currentRow.id, version: Number(currentRow.version), reused: true };
+  }
+
+  const versionRows = await client.query(
+    'select coalesce(max(version), 0) + 1 as version from pipeline_versions where project_id = $1',
+    [projectId],
+  );
+  const id = randomUUID();
+  const version = Number(versionRows.rows[0].version);
+  await client.query(
+    `insert into pipeline_versions (id, project_id, version, graph, created_by)
+     values ($1,$2,$3,$4,$5)`,
+    [id, projectId, version, JSON.stringify(graph), accountId],
+  );
+  return { id, version, reused: false };
 }
 
 const CONTROL_EVENTS = new Set([
@@ -182,10 +244,9 @@ export class RunService {
     await this.validateRunInput(projectId, graph);
 
     const runId = randomUUID();
-    const pipelineVersionId = randomUUID();
     const state = createRun({ runId, projectId, pipeline: graph });
     const client = await this.pool.connect();
-    let version = 0;
+    let pipelineVersion: PipelineVersionPlan | null = null;
     try {
       await client.query('begin');
       const active = await client.query(
@@ -194,16 +255,9 @@ export class RunService {
       );
       if (active.rowCount) throw new ConflictException('该项目已有活跃运行');
 
-      const versionRows = await client.query(
-        'select coalesce(max(version), 0) + 1 as version from pipeline_versions where project_id = $1',
-        [projectId],
-      );
-      version = Number(versionRows.rows[0].version);
-      await client.query(
-        `insert into pipeline_versions (id, project_id, version, graph, created_by)
-         values ($1,$2,$3,$4,$5)`,
-        [pipelineVersionId, projectId, version, JSON.stringify(graph), account.id],
-      );
+      // Version and run share this transaction, so a conflict or rollback
+      // leaves neither behind.
+      pipelineVersion = await resolvePipelineVersion(client, projectId, graph, account.id);
       await client.query(
         `insert into runs
           (id, project_id, pipeline_version_id, status, version, state, pipeline, created_by)
@@ -211,7 +265,7 @@ export class RunService {
         [
           runId,
           projectId,
-          pipelineVersionId,
+          pipelineVersion.id,
           state.status,
           JSON.stringify(state),
           JSON.stringify(graph),
@@ -232,7 +286,13 @@ export class RunService {
       client.release();
     }
 
-    await this.audit.record(account, 'run.create', runId, { projectId, version });
+    // The transaction assigns the plan before committing; anything else throws.
+    if (!pipelineVersion) throw new Error('pipeline version was not resolved');
+    await this.audit.record(account, 'run.create', runId, {
+      projectId,
+      version: pipelineVersion.version,
+      reused: pipelineVersion.reused,
+    });
     return this.present(await this.load(runId));
   }
 
