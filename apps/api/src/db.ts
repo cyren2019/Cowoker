@@ -48,6 +48,10 @@ create table if not exists projects (
   created_at timestamptz not null default now()
 );
 
+-- #20: archived projects are retained for 30 days before hard deletion.
+alter table projects
+  add column if not exists archived_at timestamptz;
+
 create table if not exists project_members (
   project_id text not null references projects(id) on delete cascade,
   account_id text not null references accounts(id) on delete cascade,
