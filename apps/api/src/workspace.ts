@@ -44,6 +44,8 @@ import type {
 import { WorkspaceCapacityError } from './workspace-runtime';
 
 const MAX_FILE_BYTES = 1024 * 1024;
+/** Platform metadata directories never accept user writes (§9.1). */
+const PLATFORM_DIRECTORIES = new Set(['.rounds', '.cowoker', '.pi']);
 /** Project ids are UUIDs and node ids are `[A-Za-z0-9_-]`; both fit this shape. */
 const WORKSPACE_ID = /^[A-Za-z0-9_-]{1,64}$/;
 
@@ -270,6 +272,14 @@ export class WorkspaceService {
     if (typeof content !== 'string') throw new BadRequestException('文件内容必须是文本');
     if (Buffer.byteLength(content, 'utf8') > MAX_FILE_BYTES) {
       throw new BadRequestException('文件过大');
+    }
+    // Both `/` and `\` are path separators on the API host; reject platform
+    // metadata anywhere in the path, not just at its root.
+    const segment = String(relativePath)
+      .split(/[\\/]+/)
+      .find((part) => PLATFORM_DIRECTORIES.has(part.toLowerCase()));
+    if (segment) {
+      throw new BadRequestException(`不能写入平台目录：${segment}`);
     }
     const context = await this.context(account, projectId, nodeId);
     if (context.node.type !== 'human') {

@@ -255,7 +255,7 @@ describe('RunCoordinator branch nodes', () => {
     expect(runs.appendSystem).toHaveBeenCalledWith('run-1', {
       type: 'node.fail',
       nodeId: 'gate',
-      error: 'orchestrator restarted while the branch node was evaluating',
+      error: '编排器重启时判断节点仍在求值',
     });
     expect(runs.appendSystem).toHaveBeenCalledWith('run-1', {
       type: 'node.retry',
@@ -407,7 +407,7 @@ describe('RunCoordinator branch nodes', () => {
       expect(runs.appendSystem).toHaveBeenCalledWith('run-1', {
         type: 'node.fail',
         nodeId: 'gate',
-        error: 'orchestrator restarted while the node was running',
+        error: '编排器重启时节点仍在运行',
       });
       expect(runs.appendSystem).toHaveBeenCalledWith('run-1', {
         type: 'node.retry',

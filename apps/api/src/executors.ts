@@ -51,6 +51,49 @@ export interface HttpJob {
 const OUTPUT_CAP = 1024 * 1024;
 const DEFAULT_TIMEOUT_SECONDS = 30;
 
+/**
+ * Platform variables an untrusted subprocess needs to start and find its
+ * toolchain. Everything else in the API environment (database credentials,
+ * `COWOKER_SECRET_KEY`, admin password, …) stays out of the child process.
+ */
+const SUBPROCESS_ENV_ALLOWLIST = [
+  'PATH',
+  'PATHEXT',
+  'SystemRoot',
+  'SYSTEMROOT',
+  'WINDIR',
+  'TEMP',
+  'TMP',
+  'HOME',
+  'USERPROFILE',
+  'LANG',
+  'LC_ALL',
+  'TZ',
+];
+
+/**
+ * Builds the subprocess environment from the allowlist only. Windows env names
+ * are case-insensitive, so the actual host spelling is preserved there.
+ */
+function subprocessPlatformEnv(
+  source: NodeJS.ProcessEnv = process.env,
+): Record<string, string> {
+  const result: Record<string, string> = {};
+  const caseInsensitive = process.platform === 'win32';
+  for (const name of SUBPROCESS_ENV_ALLOWLIST) {
+    const key = caseInsensitive
+      ? Object.keys(source).find((candidate) => candidate.toLowerCase() === name.toLowerCase())
+      : name;
+    const value = key === undefined ? undefined : source[key];
+    if (key !== undefined && value !== undefined) result[key] = value;
+  }
+  return result;
+}
+
+function artifactPath(input: string): string {
+  return input.replace(/\\/g, '/');
+}
+
 function sha256(data: Buffer): string {
   return createHash('sha256').update(data).digest('hex');
 }
@@ -205,7 +248,7 @@ export class ToolExecutor {
 
     const child = spawn(command, operation.executor.args ?? [], {
       cwd: workspace,
-      env: { ...process.env, ...env, ...injected },
+      env: { ...subprocessPlatformEnv(process.env), ...env, ...injected },
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
       detached: process.platform !== 'win32',
@@ -401,7 +444,8 @@ export class ToolExecutor {
     const collected: ExecutorArtifact[] = [];
 
     for (const artifact of returned) {
-      const destination = insideWorkspace(workspace, artifact.path);
+      const normalized = artifactPath(artifact.path);
+      const destination = insideWorkspace(workspace, normalized);
       let data: Buffer;
       if (artifact.url) {
         if (!http) throw new ExecutorError(`subprocess 产物不能使用 url：${artifact.path}`);
@@ -422,7 +466,7 @@ export class ToolExecutor {
         }
         mkdirSync(path.dirname(destination), { recursive: true });
         writeFileSync(destination, data);
-        collected.push({ path: artifact.path, sha256: digest, size: data.length });
+        collected.push({ path: normalized, sha256: digest, size: data.length });
       } else {
         try {
           data = readFileSync(destination);
@@ -433,7 +477,7 @@ export class ToolExecutor {
         if (artifact.sha256 && artifact.sha256 !== digest) {
           throw new ExecutorError(`产物 sha256 不一致：${artifact.path}`);
         }
-        collected.push({ path: artifact.path, sha256: digest, size: data.length });
+        collected.push({ path: normalized, sha256: digest, size: data.length });
       }
     }
 

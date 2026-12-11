@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -414,6 +414,25 @@ describe('WorkspaceService file permissions', () => {
       ok: true,
     });
     expect(readFileSync(path.join(pool.dir, 'notes', 'plan.md'), 'utf8')).toBe('done');
+  });
+
+  it('rejects writes into platform directories', async () => {
+    const { service, pool } = setup();
+
+    for (const relativePath of [
+      '.rounds/1/x',
+      '.cowoker/memory/x',
+      '.pi/x',
+      '.rounds\\1\\x',
+      'notes/.cowoker/memory/x',
+    ]) {
+      await expect(
+        service.write(assignee, 'p1', 'h', relativePath, 'x'),
+      ).rejects.toThrow(/平台目录/);
+      expect(existsSync(path.join(pool.dir, relativePath.replace(/\\/g, path.sep)))).toBe(
+        false,
+      );
+    }
   });
 
   it('rejects writes after the node is submitted', async () => {

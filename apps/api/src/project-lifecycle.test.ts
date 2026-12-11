@@ -731,6 +731,38 @@ describe('project lifecycle', () => {
       );
     });
 
+    it('lets reassignment in an active run clear the member-removal block', async () => {
+      const db = blankDb();
+      const draft = {
+        nodes: [
+          { id: 'H', type: 'human', deps: [], branches: [], assigneeId: 'member' },
+        ],
+      };
+      addProject(db, { id: 'p1', status: 'active', draft_graph: structuredClone(draft) });
+      db.members.push({ project_id: 'p1', account_id: 'owner', role: 'owner' });
+      db.members.push({ project_id: 'p1', account_id: 'member', role: 'member' });
+      db.runs.push({
+        id: 'run-live',
+        project_id: 'p1',
+        status: 'running',
+        state: {
+          status: 'running',
+          nodes: {
+            H: { id: 'H', type: 'human', status: 'running', assignee: 'other-member' },
+          },
+        },
+        pipeline: {
+          nodes: [
+            { id: 'H', type: 'human', deps: [], branches: [], assigneeId: 'member' },
+          ],
+        },
+      });
+      const { service } = await setup(db);
+
+      await expect(service.removeMember(owner, 'p1', 'member')).resolves.toBeTruthy();
+      expect(db.members.some((item) => item.account_id === 'member')).toBe(false);
+    });
+
     it('does not count terminal human nodes as unfinished', async () => {
       const db = blankDb();
       addProject(db, {

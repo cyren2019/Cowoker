@@ -121,6 +121,78 @@ describe('ToolExecutor subprocess', () => {
     expect(result.artifacts[0].sha256).toMatch(/^[0-9a-f]{64}$/);
   });
 
+  it('does not leak platform secrets but still injects declared plugin secrets', async () => {
+    const planted = ['COWOKER_SECRET_KEY', 'DATABASE_URL', 'ADMIN_PASSWORD'];
+    const saved = planted.map((name) => process.env[name]);
+    planted.forEach((name, index) => {
+      process.env[name] = `planted-${index}`;
+    });
+    try {
+      const workspace = workspaceWith({
+        'env.mjs': `
+          const leaked = Object.keys(process.env).filter((name) =>
+            name === 'COWOKER_SECRET_KEY' || name === 'DATABASE_URL' || name === 'ADMIN_PASSWORD'
+          );
+          process.stdout.write(JSON.stringify({
+            result: {
+              leaked,
+              token: process.env.PLUGIN_TOKEN ?? null,
+              path: Boolean(process.env.PATH || process.env.Path),
+            },
+            artifacts: [],
+          }));
+        `,
+      });
+      const executor = new ToolExecutor();
+      const result = await executor.submit({
+        manifest: manifest(),
+        operation: subprocessOperation({
+          args: [path.join(workspace, 'env.mjs')],
+          secrets: ['PLUGIN_TOKEN'],
+        }),
+        input: {},
+        workspace,
+        secrets: { PLUGIN_TOKEN: 's3cret' },
+      });
+
+      expect(result.status).toBe('completed');
+      if (result.status !== 'completed') return;
+      expect(result.result).toEqual({ leaked: [], token: 's3cret', path: true });
+    } finally {
+      planted.forEach((name, index) => {
+        if (saved[index] === undefined) delete process.env[name];
+        else process.env[name] = saved[index];
+      });
+    }
+  });
+
+  it('normalizes artifact paths returned with backslashes to forward slashes', async () => {
+    const workspace = workspaceWith({
+      'win.mjs': `
+        import fs from 'node:fs';
+        fs.mkdirSync('results', { recursive: true });
+        fs.writeFileSync('results/report.json', '{}');
+        process.stdout.write(JSON.stringify({
+          result: null,
+          artifacts: [{ path: 'results\\\\report.json' }],
+        }));
+      `,
+    });
+    const executor = new ToolExecutor();
+    const result = await executor.submit({
+      manifest: manifest(),
+      operation: subprocessOperation({ args: [path.join(workspace, 'win.mjs')] }),
+      input: {},
+      workspace,
+    });
+
+    expect(result.status).toBe('completed');
+    if (result.status !== 'completed') return;
+    expect(result.artifacts.map((artifact) => artifact.path)).toEqual([
+      'results/report.json',
+    ]);
+  });
+
   it('fails when a required declared artifact is missing', async () => {
     const workspace = workspaceWith({
       'ok.mjs': `process.stdout.write(JSON.stringify({ result: null, artifacts: [] }));`,

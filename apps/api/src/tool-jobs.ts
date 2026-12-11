@@ -420,6 +420,9 @@ export class ToolJobService {
 
       const artifacts = await this.checkOutputs(run, row.nodeId, result.artifacts);
       if (artifacts === null) {
+        // The executor finished, but the node's own output check failed and
+        // `node.fail` was already recorded. Settle the job as `done` because
+        // the external work itself completed; the node, not the job, failed.
         await this.settle(row.jobId, 'done');
         return;
       }

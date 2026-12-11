@@ -12,7 +12,6 @@ import {
   Req,
 } from '@nestjs/common';
 import {
-  chmodSync,
   existsSync,
   mkdirSync,
   readdirSync,
@@ -28,6 +27,7 @@ import { recordAuditSafely } from './audit-sink';
 import type { Account } from './auth';
 import { PG_POOL } from './db';
 import { errorMessage } from './errors';
+import { makeReadOnly, makeWritable } from './fs-permissions';
 import { archiveDirectory, nodeDirectory, projectArchiveDirectory } from './paths';
 import type { GraphNode } from './projects';
 
@@ -71,29 +71,6 @@ function assertNodeId(nodeId: string): void {
 
 function assertProjectId(projectId: string): void {
   if (!NODE_ID.test(projectId)) throw new BadRequestException('项目标识非法');
-}
-
-/** chmod best-effort: Windows only exposes the writable bit, but it is enough. */
-function makeReadOnly(directory: string): void {
-  try {
-    for (const entry of readdirSync(directory, { withFileTypes: true })) {
-      const full = path.join(directory, entry.name);
-      if (entry.isDirectory()) {
-        makeReadOnly(full);
-        try {
-          chmodSync(full, 0o555);
-        } catch {}
-      } else if (entry.isFile()) {
-        try {
-          chmodSync(full, 0o444);
-        } catch {}
-      }
-    }
-    chmodSync(directory, 0o555);
-  } catch {
-    // A read-only bit that cannot be set does not fail the archive; the API
-    // layer enforces read-only semantics regardless.
-  }
 }
 
 /**
@@ -378,6 +355,9 @@ export class NodeArchiveService {
     if (!row) throw new NotFoundException('归档节点不存在');
     const dir = this.containedArchivePath(row.project_id, row.dir);
 
+    // Archived directories are chmod read-only; POSIX cannot delete files out
+    // of a `0555` directory, and Windows cannot delete read-only files.
+    makeWritable(dir);
     rmSync(dir, { recursive: true, force: true });
     await this.pool.query(
       'delete from archived_nodes where project_id = $1 and node_id = $2',

@@ -107,7 +107,7 @@ describe('RunCoordinator recovery', () => {
     expect(runs.appendSystem).toHaveBeenCalledWith('run-1', {
       type: 'node.fail',
       nodeId: 'A',
-      error: 'orchestrator restarted while the node was running',
+      error: '编排器重启时节点仍在运行',
     });
   });
 
@@ -251,7 +251,7 @@ describe('RunCoordinator tool nodes', () => {
     expect(runs.appendSystem).toHaveBeenCalledWith('run-1', {
       type: 'node.fail',
       nodeId: 'T',
-      error: 'orchestrator restarted while the tool node was running',
+      error: '编排器重启时工具节点仍在运行',
     });
     expect(runs.appendSystem).toHaveBeenCalledWith('run-1', { type: 'node.retry', nodeId: 'T' });
   });

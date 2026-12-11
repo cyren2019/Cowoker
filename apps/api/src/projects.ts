@@ -29,6 +29,7 @@ import { AuditService } from './audit';
 import type { Account } from './auth';
 import { BranchConfigError, parseBranchNodeConfig, type BranchMap } from './branch';
 import { PG_POOL } from './db';
+import { makeWritable } from './fs-permissions';
 import { NodeArchiveController, NodeArchiveService } from './node-archive';
 import { nodeDirectory, projectDirectory, projectSharedDirectory } from './paths';
 import { validateToolNodeBinding } from './tool-nodes';
@@ -606,6 +607,9 @@ export class ProjectService {
       client.release();
     }
 
+    // Node archives inside the project may be read-only; restore write
+    // permission before the recursive delete.
+    makeWritable(projectDirectory(projectId));
     rmSync(projectDirectory(projectId), { recursive: true, force: true });
     await this.audit.record(account, 'project.delete', projectId, {
       name: project.name,
@@ -657,20 +661,29 @@ export class ProjectService {
 
   private async unfinishedHumanNodes(project: any, accountId: string): Promise<string[]> {
     const unfinished = new Set<string>();
-    for (const node of project.draft_graph?.nodes ?? []) {
-      if (node.type === 'human' && node.assigneeId === accountId) unfinished.add(node.id);
-    }
+    // A node in an active run is evaluated from the run's effective state: a
+    // takeover or reassignment there supersedes the draft assignment.
+    const activeNodeIds = new Set<string>();
     const { rows } = await this.pool.query(
       "select state, pipeline from runs where project_id = $1 and status in ('running','paused','awaiting_decision')",
       [project.id],
     );
     for (const run of rows) {
       for (const node of run.pipeline?.nodes ?? []) {
-        if (node.type !== 'human' || node.assigneeId !== accountId) continue;
-        const status = run.state?.nodes?.[node.id]?.status;
+        const nodeState = run.state?.nodes?.[node.id];
+        const type = nodeState?.type ?? node.type;
+        if (type !== 'human') continue;
+        activeNodeIds.add(node.id);
+        const assignee = nodeState?.assignee ?? node.assigneeId;
+        if (assignee !== accountId) continue;
+        const status = nodeState?.status;
         if (status === 'done' || status === 'skipped' || status === 'cancelled') continue;
         unfinished.add(node.id);
       }
+    }
+    for (const node of project.draft_graph?.nodes ?? []) {
+      if (activeNodeIds.has(node.id)) continue;
+      if (node.type === 'human' && node.assigneeId === accountId) unfinished.add(node.id);
     }
     return [...unfinished].sort((a, b) => a.localeCompare(b));
   }

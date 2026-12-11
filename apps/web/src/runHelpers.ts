@@ -83,6 +83,15 @@ export function canCancelRun(run: Run | null): boolean {
 }
 
 /**
+ * Mirrors the server's `parseBranchNodeConfig`: only an explicit
+ * `mode === 'agent'` selects agent mode. A missing, default, or malformed
+ * value is `formula`, so the UI and the engine agree on which branches exist.
+ */
+export function branchModeOf(graphNode: GraphNode | undefined): 'formula' | 'agent' {
+  return graphNode?.mode === 'agent' ? 'agent' : 'formula';
+}
+
+/**
  * §5.2/§5.7: the owner may stop a ready/running agent, a ready/running or
  * external-waiting tool node, and a ready/running agent-mode judgment. The
  * effective type matters: a taken-over node is human and is not stopped here.
@@ -101,7 +110,7 @@ export function canCancelNode(
   if (state.type === 'agent') return status === 'running' || status === 'ready';
   if (state.type === 'branch') {
     return (
-      graphNode?.mode === 'agent' && (status === 'running' || status === 'ready')
+      branchModeOf(graphNode) === 'agent' && (status === 'running' || status === 'ready')
     );
   }
   return false;
