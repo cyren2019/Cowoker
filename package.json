@@ -14,6 +14,8 @@
     "dev:api": "node scripts/dev-api.mjs",
     "dev:web": "npm --workspace @cowoker/web run dev",
     "smoke": "node scripts/smoke-m1.mjs",
+    "runner:example": "node examples/http-runner/server.mjs",
+    "runner:test": "node --test examples/http-runner/test/contract.test.mjs",
     "recovery": "node scripts/recovery-test.mjs",
     "e2e:real": "node scripts/e2e-real.mjs",
     "member:create": "node scripts/create-member.mjs",
