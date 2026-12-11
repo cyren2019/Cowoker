@@ -196,4 +196,41 @@ describe('buildSessionBrief', () => {
     expect(prompt).toContain('不会走默认分支');
     expect(prompt).toContain('判断上游交付物是否达标。');
   });
+
+  it('carries a return package into the brief and prompt', () => {
+    const returnPackage = {
+      round: 2,
+      finishedRound: 1,
+      from: 'review',
+      to: 'build',
+      reason: '载荷数值与工况表不一致，需要重算。',
+      artifacts: [{ path: 'out/result.md', size: 10, sha256: 'abc123' }],
+      memory: [{ path: 'memo.md', size: 5, content: '优先核对工况表。' }],
+    };
+    const brief = buildSessionBrief({
+      runId: 'run-1',
+      projectId: 'project-1',
+      nodeId: 'build',
+      nodeName: '载荷计算',
+      round: 2,
+      attempt: 1,
+      model: 'deepseek/deepseek-flash',
+      provider: 'deepseek',
+      task: '按退回说明重做。',
+      roleCard: null,
+      outputs: null,
+      artifactSpecs: [],
+      upstream: [],
+      returnPackage,
+    });
+
+    expect(brief.returnPackage).toEqual(returnPackage);
+    const prompt = renderSessionBriefPrompt(brief);
+    expect(prompt).toContain('## 退回包');
+    expect(prompt).toContain('review → build');
+    expect(prompt).toContain('载荷数值与工况表不一致');
+    expect(prompt).toContain('out/result.md');
+    expect(prompt).toContain('abc123');
+    expect(prompt).toContain('优先核对工况表。');
+  });
 });

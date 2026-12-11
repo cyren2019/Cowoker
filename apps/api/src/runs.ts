@@ -60,8 +60,10 @@ import {
 } from './tool-concurrency';
 import { PG_POOL } from './db';
 import {
+  ancestorsOf,
   applyEvent,
   createRun,
+  descendantsOf,
   EngineError,
   type RunEvent,
   type RunState,
@@ -69,6 +71,17 @@ import {
 import { errorMessage } from './errors';
 import { DATA_DIR, nodeDirectory, projectSharedDirectory } from './paths';
 import { NodeArchiveService } from './node-archive';
+import {
+  archiveReturnRound,
+  loadReturnPackage,
+  loadRunRoundRows,
+  persistReturnPackage,
+  removeReturnPackage,
+  type ReturnNodeInput,
+  type ReturnPackage,
+  type RunRoundRow,
+} from './rounds';
+import type { BriefReturnPackage } from './session-brief';
 import {
   ProjectService,
   ProjectsModule,
@@ -617,7 +630,33 @@ export class RunService {
       id: typeof event.id === 'string' && event.id ? event.id : randomUUID(),
     } as RunEvent;
 
-    const state = await applyWithRetry(this.pool, runId, payload);
+    // §5.6 + decision.addRound: the deferred return's round starts here, so
+    // archive its nodes and persist the package before the state increments.
+    let preparedPackage: ReturnPackage | null = null;
+    if (payload.type === 'decision.addRound' && run.state.pendingReturn) {
+      const pending = run.state.pendingReturn;
+      try {
+        preparedPackage = await this.prepareReturnRound(
+          run,
+          pending.to,
+          pending.from,
+          pending.reason,
+          run.state.round,
+        );
+      } catch (error) {
+        throw new BadRequestException(`新轮次归档失败：${errorMessage(error)}`);
+      }
+    }
+
+    let state: RunState;
+    try {
+      state = await applyWithRetry(this.pool, runId, payload);
+    } catch (error) {
+      if (preparedPackage) {
+        await removeReturnPackage(this.pool, runId, preparedPackage.round).catch(() => {});
+      }
+      throw error;
+    }
     await this.audit.record(account, 'run.event', runId, {
       type: payload.type,
       nodeId: payload.nodeId,
@@ -770,7 +809,11 @@ export class RunService {
     nodeId: string,
     action: 'start' | 'submit',
     note = '',
-    options: { confirmSharedChanges?: boolean } = {},
+    options: {
+      confirmSharedChanges?: boolean;
+      /** A return request submitted in place of a normal completion. */
+      return?: { to?: unknown; reason?: unknown } | null;
+    } = {},
   ): Promise<{ state: RunState }> {
     const run = await this.load(runId);
     await this.projects.access(account, run.project_id);
@@ -785,6 +828,8 @@ export class RunService {
 
     const before = run.state.nodes[nodeId]?.status;
     let state = run.state;
+    let returnRequest: { to: string; reason: string } | null = null;
+    let preparedPackage: ReturnPackage | null = null;
     if (action === 'start') {
       if (state.nodes[nodeId]?.status === 'running') return { state };
       if (state.nodes[nodeId]?.status !== 'ready') {
@@ -811,45 +856,56 @@ export class RunService {
         throw new BadRequestException('节点当前不可提交');
       }
 
-      const artifactSpecs = await this.artifactSpecsFor(graphNode);
-      let missingSpecs: OutputSpec[];
-      try {
-        missingSpecs = missingRequiredArtifacts(
-          nodeDirectory(run.project_id, nodeId),
-          artifactSpecs,
-        );
-      } catch (error) {
-        throw new BadRequestException(`无法检查输出声明：${errorMessage(error)}`);
-      }
-      if (missingSpecs.length) {
-        await this.audit.record(account, 'run.node.submitRejected', runId, {
-          nodeId,
-          reason: 'missing-artifacts',
-          missing: missingSpecs.map((spec) => ({ name: spec.name, glob: spec.glob })),
-        });
-        throw new BadRequestException({
-          message: `缺少必需输出：${describeOutputSpecs(missingSpecs)}`,
-          missing: missingSpecs.map((spec) => ({ name: spec.name, glob: spec.glob })),
-        });
-      }
-      // §4.3: with no required output, the text conclusion is the completion evidence.
-      if (!artifactSpecs.some((spec) => spec.required) && !note.trim()) {
-        await this.audit.record(account, 'run.node.submitRejected', runId, {
-          nodeId,
-          reason: 'missing-note',
-        });
-        throw new BadRequestException('该节点没有必需输出，请填写文字结论后再提交');
-      }
+      returnRequest =
+        options.return !== undefined && options.return !== null
+          ? this.validateReturnRequest(state, nodeId, options.return)
+          : null;
 
-      // ADR-0007: list shared-directory files changed since this member opened
-      // a workspace and let them confirm; concurrent edits are not an error.
-      const sharedChanges = await this.sharedChangesFor(account, run.project_id, nodeId);
-      if (sharedChanges.files.length && options.confirmSharedChanges !== true) {
-        throw new ConflictException({
-          message: '共享目录自你打开后已变化，请确认后继续提交。',
-          files: sharedChanges.files,
-          baselineCapturedAt: sharedChanges.capturedAt,
-        });
+      let artifactSpecs: OutputSpec[] = [];
+      let sharedChanges: SharedChanges = NO_SHARED_CHANGES;
+      // A return is a decision, not a deliverable completion: the review node
+      // does not have to satisfy its own output declaration to send work back.
+      if (!returnRequest) {
+        artifactSpecs = await this.artifactSpecsFor(graphNode);
+        let missingSpecs: OutputSpec[];
+        try {
+          missingSpecs = missingRequiredArtifacts(
+            nodeDirectory(run.project_id, nodeId),
+            artifactSpecs,
+          );
+        } catch (error) {
+          throw new BadRequestException(`无法检查输出声明：${errorMessage(error)}`);
+        }
+        if (missingSpecs.length) {
+          await this.audit.record(account, 'run.node.submitRejected', runId, {
+            nodeId,
+            reason: 'missing-artifacts',
+            missing: missingSpecs.map((spec) => ({ name: spec.name, glob: spec.glob })),
+          });
+          throw new BadRequestException({
+            message: `缺少必需输出：${describeOutputSpecs(missingSpecs)}`,
+            missing: missingSpecs.map((spec) => ({ name: spec.name, glob: spec.glob })),
+          });
+        }
+        // §4.3: with no required output, the text conclusion is the completion evidence.
+        if (!artifactSpecs.some((spec) => spec.required) && !note.trim()) {
+          await this.audit.record(account, 'run.node.submitRejected', runId, {
+            nodeId,
+            reason: 'missing-note',
+          });
+          throw new BadRequestException('该节点没有必需输出，请填写文字结论后再提交');
+        }
+
+        // ADR-0007: list shared-directory files changed since this member opened
+        // a workspace and let them confirm; concurrent edits are not an error.
+        sharedChanges = await this.sharedChangesFor(account, run.project_id, nodeId);
+        if (sharedChanges.files.length && options.confirmSharedChanges !== true) {
+          throw new ConflictException({
+            message: '共享目录自你打开后已变化，请确认后继续提交。',
+            files: sharedChanges.files,
+            baselineCapturedAt: sharedChanges.capturedAt,
+          });
+        }
       }
 
       if (status === 'ready') {
@@ -862,12 +918,38 @@ export class RunService {
       if (state.nodes[nodeId]?.status !== 'running') {
         throw new BadRequestException('节点当前不可提交');
       }
+
+      // §5.6: stop every live descendant session/job first, then do the file
+      // work before the engine increments the round.
+      if (returnRequest) {
+        await this.stopReturnDescendants(run, returnRequest.to, nodeId, account);
+        const budget = run.state.returnBudget[returnRequest.to] ?? { count: 0, limit: 3 };
+        // An over-limit return does not start a round; its archive is deferred
+        // until the owner chooses 加一轮.
+        if (budget.count < budget.limit) {
+          try {
+            preparedPackage = await this.prepareReturnRound(
+              run,
+              returnRequest.to,
+              nodeId,
+              returnRequest.reason,
+              run.state.round,
+            );
+          } catch (error) {
+            throw new BadRequestException(`新轮次归档失败：${errorMessage(error)}`);
+          }
+        }
+      }
+
       try {
         state = await applyWithRetry(this.pool, runId, {
           id: randomUUID(),
           type: 'node.done',
           nodeId,
           note,
+          ...(returnRequest
+            ? { return: { to: returnRequest.to, reason: returnRequest.reason } }
+            : {}),
         });
       } catch (error) {
         const latest = await this.load(runId);
@@ -875,6 +957,10 @@ export class RunService {
           await this.recordSharedConfirmation(account, run.project_id, nodeId, sharedChanges.files);
           await this.stopWorkspace(run.project_id, nodeId, 'submitted');
           return { state: latest.state };
+        }
+        // The files were archived for a round that never started.
+        if (preparedPackage && latest.state.round === run.state.round) {
+          await removeReturnPackage(this.pool, runId, preparedPackage.round).catch(() => {});
         }
         throw error;
       }
@@ -886,11 +972,191 @@ export class RunService {
       note,
       before,
       after: state.nodes[nodeId]?.status,
+      ...(returnRequest ? { return: returnRequest } : {}),
     });
     if (action === 'submit') {
       await this.stopWorkspace(run.project_id, nodeId, 'submitted');
     }
     return { state };
+  }
+
+  /** §5.6: only an ancestor may receive a return; the reason is required. */
+  private validateReturnRequest(
+    state: RunState,
+    nodeId: string,
+    request: { to?: unknown; reason?: unknown },
+  ): { to: string; reason: string } {
+    const to = typeof request.to === 'string' ? request.to.trim() : '';
+    if (!to) throw new BadRequestException('退回目标不能为空');
+    if (!state.nodes[to]) throw new BadRequestException(`退回目标不存在：${to}`);
+    if (!ancestorsOf(state, nodeId).has(to)) {
+      throw new BadRequestException(`退回目标 ${to} 不是节点 ${nodeId} 的祖先`);
+    }
+    const reason = typeof request.reason === 'string' ? request.reason.trim() : '';
+    if (!reason) throw new BadRequestException('退回说明不能为空');
+    return { to, reason };
+  }
+
+  /**
+   * Stops live descendant sessions/jobs before a return. The submitting node
+   * itself is excluded: it is finished by the same `node.done` event that
+   * carries the return. A `node.cancel` event makes the engine's "no running
+   * descendant" invariant true and leaves an audit trail.
+   */
+  private async stopReturnDescendants(
+    run: RunRecord,
+    toId: string,
+    fromId: string,
+    account: Account,
+  ): Promise<void> {
+    for (const nodeId of descendantsOf(run.state, toId)) {
+      if (nodeId === fromId) continue;
+      const node = run.state.nodes[nodeId];
+      if (!node || (node.status !== 'running' && node.status !== 'waiting_external')) continue;
+
+      const graphNode = (run.pipeline.nodes as GraphNode[]).find((item) => item.id === nodeId);
+      const type = graphNode?.type ?? node.type;
+      const detail: Record<string, unknown> = {
+        to: toId,
+        nodeId,
+        type,
+        status: node.status,
+      };
+
+      if (type === 'tool') {
+        const jobIds = (await this.toolJobs?.cancel(run.id, nodeId)) ?? [];
+        detail.jobIds = jobIds;
+        if (jobIds.length) {
+          await recordAuditSafely(
+            this.audit,
+            'tool.job.cancelled',
+            run.id,
+            { nodeId, jobIds },
+            'return',
+          );
+        }
+      } else {
+        await this.cancelRuntime({ runId: run.id, nodeId });
+      }
+      await this.stopWorkspace(run.project_id, nodeId, 'returned');
+
+      try {
+        await this.appendSystem(run.id, { type: 'node.cancel', nodeId });
+      } catch (error) {
+        // The node may have finished between the read and the stop; the return
+        // application still enforces the engine invariant.
+        await recordAuditSafely(
+          this.audit,
+          'run.return.stopFailed',
+          `${run.id}/${nodeId}`,
+          { error: errorMessage(error) },
+          'return',
+        );
+      }
+      await this.audit.record(account, 'run.return.stopped', run.id, detail);
+    }
+  }
+
+  /**
+   * Snapshot + cleanup every node reset by the return, then persist the
+   * package. Runs before `applyReturn` increments the round (§5.6).
+   */
+  private async prepareReturnRound(
+    run: RunRecord,
+    toId: string,
+    fromId: string,
+    reason: string,
+    finishedRound: number,
+  ): Promise<ReturnPackage> {
+    const nodes: ReturnNodeInput[] = [];
+    for (const nodeId of descendantsOf(run.state, toId)) {
+      const graphNode = (run.pipeline.nodes as GraphNode[]).find((item) => item.id === nodeId);
+      nodes.push({
+        nodeId,
+        dir: nodeDirectory(run.project_id, nodeId),
+        specs: graphNode ? await this.artifactSpecsFor(graphNode) : [],
+      });
+    }
+    const pkg = archiveReturnRound({ nodes, finishedRound, from: fromId, to: toId, reason });
+    await persistReturnPackage(this.pool, run.id, pkg);
+    return pkg;
+  }
+
+  private presentRound(row: RunRoundRow): any {
+    const pkg = typeof row.package === 'string' ? JSON.parse(row.package) : row.package;
+    return {
+      round: Number(row.round),
+      finishedRound: Number(row.finished_round),
+      from: row.from_node,
+      to: row.to_node,
+      reason: row.reason,
+      nodes: pkg?.nodes ?? {},
+      targetArtifacts: pkg?.targetArtifacts ?? [],
+      memory: pkg?.memory ?? [],
+      createdAt: row.created_at,
+    };
+  }
+
+  /** Round history for a whole run, including per-node manifests and packages. */
+  async rounds(account: Account, runId: string): Promise<any[]> {
+    const run = await this.load(runId);
+    await this.projects.access(account, run.project_id);
+    return (await loadRunRoundRows(this.pool, runId)).map((row) => this.presentRound(row));
+  }
+
+  /** Round history for one node; only rounds that reset the node appear. */
+  async nodeRounds(account: Account, runId: string, nodeId: string): Promise<any[]> {
+    const run = await this.load(runId);
+    await this.projects.access(account, run.project_id);
+    if (!run.state.nodes[nodeId]) throw new NotFoundException('节点不存在');
+
+    const history: any[] = [];
+    for (const row of await loadRunRoundRows(this.pool, runId)) {
+      const pkg = typeof row.package === 'string' ? JSON.parse(row.package) : row.package;
+      const manifest = pkg?.nodes?.[nodeId];
+      if (!manifest) continue;
+      history.push({
+        round: Number(row.round),
+        finishedRound: Number(row.finished_round),
+        from: row.from_node,
+        to: row.to_node,
+        reason: row.reason,
+        isTarget: row.to_node === nodeId,
+        artifacts: manifest.artifacts ?? [],
+        returnPackage: {
+          round: Number(row.round),
+          finishedRound: Number(row.finished_round),
+          from: row.from_node,
+          to: row.to_node,
+          reason: row.reason,
+          targetArtifacts: pkg.targetArtifacts ?? [],
+          memory: pkg.memory ?? [],
+        },
+        createdAt: row.created_at,
+      });
+    }
+    return history;
+  }
+
+  /** The package injected into the node's current round, if it was reset. */
+  async returnPackage(account: Account, runId: string, nodeId: string): Promise<any> {
+    const run = await this.load(runId);
+    await this.projects.access(account, run.project_id);
+    const node = run.state.nodes[nodeId];
+    if (!node) throw new NotFoundException('节点不存在');
+
+    const pkg = await loadReturnPackage(this.pool, runId, node.round);
+    if (!pkg?.nodes?.[nodeId]) throw new NotFoundException('该节点本轮没有退回包');
+    return {
+      round: pkg.round,
+      finishedRound: pkg.finishedRound,
+      from: pkg.from,
+      to: pkg.to,
+      reason: pkg.reason,
+      artifacts: pkg.nodes[nodeId].artifacts ?? [],
+      targetArtifacts: pkg.targetArtifacts ?? [],
+      memory: pkg.memory ?? [],
+    };
   }
 
   /** Node override wins; otherwise the bound role card version's declaration. */
@@ -994,6 +1260,29 @@ export class RunsController {
     return this.runs.transcript(request.account, id, nodeId);
   }
 
+  @Get('runs/:id/rounds')
+  rounds(@Req() request: { account: Account }, @Param('id') id: string): Promise<any[]> {
+    return this.runs.rounds(request.account, id);
+  }
+
+  @Get('runs/:id/nodes/:nodeId/rounds')
+  nodeRounds(
+    @Req() request: { account: Account },
+    @Param('id') id: string,
+    @Param('nodeId') nodeId: string,
+  ): Promise<any[]> {
+    return this.runs.nodeRounds(request.account, id, nodeId);
+  }
+
+  @Get('runs/:id/nodes/:nodeId/return-package')
+  returnPackage(
+    @Req() request: { account: Account },
+    @Param('id') id: string,
+    @Param('nodeId') nodeId: string,
+  ): Promise<any> {
+    return this.runs.returnPackage(request.account, id, nodeId);
+  }
+
   @Post('runs/:id/events')
   append(
     @Req() request: { account: Account },
@@ -1026,10 +1315,15 @@ export class RunsController {
     @Req() request: { account: Account },
     @Param('id') id: string,
     @Param('nodeId') nodeId: string,
-    @Body() body: { note?: string; confirmSharedChanges?: boolean },
+    @Body() body: {
+      note?: string;
+      confirmSharedChanges?: boolean;
+      return?: { to?: string; reason?: string };
+    },
   ): Promise<{ state: RunState }> {
     return this.runs.humanAction(request.account, id, nodeId, 'submit', body?.note ?? '', {
       confirmSharedChanges: body?.confirmSharedChanges === true,
+      return: body?.return,
     });
   }
 }
@@ -1495,6 +1789,35 @@ export class RunCoordinator implements OnApplicationBootstrap, OnModuleDestroy {
           : null,
       outputs: declaredOutputs(graphNode, roleCard),
       artifactSpecs: resolveArtifactSpecs(nodeArtifactSpecs(graphNode), roleCard?.artifactSpecs),
+      returnPackage: await this.returnPackageFor(run, nodeId),
+    };
+  }
+
+  /**
+   * The package for the node's current round, present only when this run's
+   * return reset the node; independent branches stay on their old round.
+   */
+  private async returnPackageFor(
+    run: RunRecord,
+    nodeId: string,
+  ): Promise<BriefReturnPackage | null> {
+    const round = run.state.nodes[nodeId]?.round ?? 1;
+    let pkg: ReturnPackage | null;
+    try {
+      pkg = await loadReturnPackage(this.pool, run.id, round);
+    } catch (error) {
+      console.error('[coordinator] return package lookup:', error);
+      return null;
+    }
+    if (!pkg?.nodes?.[nodeId]) return null;
+    return {
+      round: pkg.round,
+      finishedRound: pkg.finishedRound,
+      from: pkg.from,
+      to: pkg.to,
+      reason: pkg.reason,
+      artifacts: pkg.targetArtifacts ?? [],
+      memory: pkg.memory ?? [],
     };
   }
 
@@ -1503,11 +1826,11 @@ export class RunCoordinator implements OnApplicationBootstrap, OnModuleDestroy {
    * credential and usage path as an agent node, with the decision contract in
    * the brief and the node timeout enforced by the executor.
    */
-  private decisionExecutionFor(
+  private async decisionExecutionFor(
     run: RunRecord,
     nodeId: string,
     nodeName: string,
-  ): AgentExecution {
+  ): Promise<AgentExecution> {
     const graphNode = (run.pipeline.nodes as GraphNode[]).find((item) => item.id === nodeId);
     const config = parseBranchNodeConfig(graphNode);
     if (config.mode !== 'agent') {
@@ -1522,6 +1845,7 @@ export class RunCoordinator implements OnApplicationBootstrap, OnModuleDestroy {
       prompt: config.prompt,
       outputs: null,
       artifactSpecs: [],
+      returnPackage: await this.returnPackageFor(run, nodeId),
       timeoutMs: config.timeoutSeconds * 1000,
       decision: {
         resultFile: DECISION_RESULT_FILE,

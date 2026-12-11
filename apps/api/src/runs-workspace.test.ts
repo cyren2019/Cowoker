@@ -44,11 +44,21 @@ function runRecord(
 }
 
 beforeEach(() => {
-  rmSync(projectDirectory('p1'), { recursive: true, force: true });
+  rmSync(projectDirectory('p1'), {
+    recursive: true,
+    force: true,
+    maxRetries: 5,
+    retryDelay: 100,
+  });
 });
 
 afterEach(() => {
-  rmSync(projectDirectory('p1'), { recursive: true, force: true });
+  rmSync(projectDirectory('p1'), {
+    recursive: true,
+    force: true,
+    maxRetries: 5,
+    retryDelay: 100,
+  });
 });
 
 function setup(

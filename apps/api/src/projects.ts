@@ -45,6 +45,8 @@ export interface GraphNode {
   deadline?: string | null;
   /** Node-level instance override of the role card's output declaration. */
   artifactSpecs?: OutputSpec[];
+  /** Per-node return budget; defaults to RETURN_BUDGET_LIMIT or 3 (#16). */
+  returnLimit?: number;
   /** Branch node: `formula` is the default evaluation mode (ticket #15 adds agent). */
   mode?: 'formula' | 'agent';
   formula?: string;
@@ -88,6 +90,14 @@ export function validateGraph(input: unknown): Graph {
     }
     if (ids.has(node.id)) throw new BadRequestException(`节点 id 重复：${node.id}`);
     if (!NODE_TYPES.has(node.type)) throw new BadRequestException(`未知节点类型：${node.type}`);
+    if (
+      node.returnLimit !== undefined &&
+      (typeof node.returnLimit !== 'number' ||
+        !Number.isInteger(node.returnLimit) ||
+        node.returnLimit < 1)
+    ) {
+      throw new BadRequestException(`节点 ${node.id} 的 returnLimit 必须是正整数`);
+    }
     ids.add(node.id);
   }
 
