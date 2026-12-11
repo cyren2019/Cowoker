@@ -22,6 +22,7 @@ export type WorkspaceStopReason =
   | 'submitted'
   | 'returned'
   | 'taken-over'
+  | 'reassigned'
   | 'idle'
   | 'node-not-running'
   | 'run-cancelled'

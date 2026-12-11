@@ -24,7 +24,7 @@
  * 脚本不打印任何密钥、token 或密码。
  */
 import { execFileSync, spawn } from 'node:child_process';
-import { createHash, randomBytes, randomUUID, scrypt } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import {
   existsSync,
   mkdirSync,
@@ -36,12 +36,11 @@ import {
 import { createServer } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { promisify } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import pg from 'pg';
 import { createApiClient, createChecker, isOk, sleep, waitForRun } from './lib/api.mjs';
+import { hashPassword } from './lib/password.mjs';
 
-const scryptAsync = promisify(scrypt);
 const ROOT = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 const RUNNER_MANIFEST = path.join(ROOT, 'examples', 'http-runner', 'plugins', 'manifest.yaml');
 const RUNNER_SERVER = path.join(ROOT, 'examples', 'http-runner', 'server.mjs');
@@ -183,12 +182,6 @@ async function waitForHealthDown(url, timeoutMs = 20000) {
   return false;
 }
 
-async function hashPassword(password) {
-  const salt = randomBytes(16).toString('hex');
-  const derived = await scryptAsync(password, salt, 64);
-  return `scrypt$${salt}$${Buffer.from(derived).toString('hex')}`;
-}
-
 function sha256(data) {
   return createHash('sha256').update(data).digest('hex');
 }
@@ -284,7 +277,10 @@ function buildGraph({ simId, reviewId, cards }) {
         deps: [],
         roleCardVersionId: cards.get('role-dev').version_id,
         position: { x: 0, y: 0 },
-        outputs: [{ name: '准备结果', glob: 'agent-output.md', required: true }],
+        outputs: [
+          { name: '准备结果', glob: 'agent-output.md', required: true },
+          { name: '用例矩阵', glob: 'case-matrix.yaml', required: true },
+        ],
       },
       {
         id: 'simulate',
@@ -527,6 +523,20 @@ async function main() {
       interval: 500,
     });
     check(statusOf(runView, 'prepare') === 'done', `准备输入 agent 完成（${statusOf(runView, 'prepare')}）`);
+    const caseMatrixFile = path.join(
+      dataDir,
+      'projects',
+      projectId,
+      'nodes',
+      'prepare',
+      'case-matrix.yaml',
+    );
+    check(existsSync(caseMatrixFile), '准备节点生成 §11 第 4 步的 case-matrix.yaml（fake 占位）');
+    check(
+      existsSync(caseMatrixFile) &&
+        readFileSync(caseMatrixFile, 'utf8') === '# fake artifact: case-matrix.yaml\n',
+      'case-matrix.yaml 内容为确定性 fake 占位',
+    );
     check(statusOf(runView, 'simulate') === 'ready', '仿真人工节点就绪');
     check(statusOf(runView, 'check') === 'ready', '核对工况人工节点并行就绪');
     check(statusOf(runView, 'report') !== 'blocked', '外部作业工具节点已就绪或已开始');
@@ -734,8 +744,13 @@ async function main() {
       '1',
     );
     const snapshotFile = path.join(snapshotRoot, 'simulation', 'result.md');
-    check(existsSync(snapshotRoot), '仿真节点 .rounds/1 快照存在');
+    const snapshotOwner = path.join(snapshotRoot, '.snapshot-run');
+    check(existsSync(snapshotRoot), '仿真节点 .rounds/1（本运行首个快照）存在');
     check(existsSync(snapshotFile), '.rounds/1 内含第 1 轮产物');
+    check(
+      existsSync(snapshotOwner) && readFileSync(snapshotOwner, 'utf8').trim() === runId,
+      '快照标记归属本运行，后续运行同轮次不会覆盖',
+    );
     check(
       existsSync(snapshotFile) &&
         sha256(readFileSync(snapshotFile)) === expectedRoundOneSha,

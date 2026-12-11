@@ -122,6 +122,8 @@ export interface RunStateNode {
   selected: string | null;
   /** Effective assignee after a takeover, else the graph assignee. */
   assignee?: string | null;
+  /** Run-scoped takeover metadata; enables persisting the node to the draft. */
+  takeover?: { fromType: string; at: string; by: string };
   attempt?: number;
   error?: string;
   retryable?: boolean;

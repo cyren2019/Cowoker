@@ -50,6 +50,8 @@ interface RunPanelProps {
   onControl: (type: 'run.pause' | 'run.resume' | 'run.cancel') => Promise<boolean>;
   onCancelNode: (nodeId: string) => Promise<boolean>;
   onDecision: (body: DecisionBody) => Promise<boolean>;
+  onPersistTakeover: (nodeId: string) => Promise<boolean>;
+  onAssignNode: (nodeId: string, assigneeId: string) => Promise<boolean>;
 }
 
 export function RunPanel({
@@ -68,8 +70,11 @@ export function RunPanel({
   onControl,
   onCancelNode,
   onDecision,
+  onPersistTakeover,
+  onAssignNode,
 }: RunPanelProps) {
   const availability = decisionAvailability(run);
+  const terminal = run?.status === 'completed' || run?.status === 'cancelled';
 
   const control = async (
     type: 'run.pause' | 'run.resume' | 'run.cancel',
@@ -168,6 +173,26 @@ export function RunPanel({
                     停止
                   </button>
                 )}
+                {canManage &&
+                  effectiveType === 'human' &&
+                  (nodeState.status === 'ready' || nodeState.status === 'running') &&
+                  members.length > 0 && (
+                    <AssignControl
+                      nodeId={nodeState.id}
+                      label={graphNode?.name ?? nodeState.id}
+                      members={members}
+                      busy={busy}
+                      onAssign={onAssignNode}
+                    />
+                  )}
+                {canManage && terminal && nodeState.type === 'human' && nodeState.takeover && (
+                  <button
+                    onClick={() => onPersistTakeover(nodeState.id)}
+                    disabled={busy}
+                  >
+                    永久改为人工节点
+                  </button>
+                )}
                 <a href={`#/projects/${projectId}/nodes/${nodeState.id}`}>工作区</a>
               </div>
             );
@@ -198,6 +223,42 @@ export function RunPanel({
         />
       )}
     </div>
+  );
+}
+
+function AssignControl({
+  nodeId,
+  label,
+  members,
+  busy,
+  onAssign,
+}: {
+  nodeId: string;
+  label: string;
+  members: Member[];
+  busy: boolean;
+  onAssign: (nodeId: string, assigneeId: string) => Promise<boolean>;
+}) {
+  const [target, setTarget] = useState('');
+  return (
+    <span className="assign-control">
+      <select
+        aria-label={`转派 ${label}`}
+        value={target}
+        onChange={(event) => setTarget(event.target.value)}
+        disabled={busy}
+      >
+        <option value="">选择承担者</option>
+        {members.map((member) => (
+          <option key={member.accountId} value={member.accountId}>
+            {member.displayName}
+          </option>
+        ))}
+      </select>
+      <button onClick={() => target && onAssign(nodeId, target)} disabled={!target || busy}>
+        转派
+      </button>
+    </span>
   );
 }
 

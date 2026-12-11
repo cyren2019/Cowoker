@@ -1,6 +1,5 @@
 import { createHash } from 'node:crypto';
 import {
-  chmodSync,
   copyFileSync,
   existsSync,
   lstatSync,
@@ -12,10 +11,12 @@ import {
   statSync,
   symlinkSync,
   unlinkSync,
+  writeFileSync,
 } from 'node:fs';
 import path from 'node:path';
 import type { Pool } from 'pg';
 import { globToRegExp, type OutputSpec } from './artifacts';
+import { makeReadOnly, makeWritable } from './fs-permissions';
 
 /** One archived file inside `.rounds/{round}/`; `path` is node-dir relative. */
 export interface RoundArtifact {
@@ -59,6 +60,8 @@ export interface ReturnNodeInput {
 const MAX_MEMORY_FILE_CHARS = 16_384;
 const HISTORY_DIR = '.rounds';
 const PLATFORM_DIRS = new Set(['.rounds', '.cowoker', '.pi']);
+/** Reserved hidden file recording which run owns a `.rounds/{round}` snapshot. */
+const SNAPSHOT_OWNER_FILE = '.snapshot-run';
 
 function sha256Of(file: string): string {
   return createHash('sha256').update(readFileSync(file)).digest('hex');
@@ -101,6 +104,8 @@ function copyTree(source: string, destination: string, excluded: string): void {
   for (const entry of entries) {
     const from = path.join(source, entry.name);
     if (path.resolve(from) === excluded) continue;
+    // The owner marker is platform metadata, not a deliverable snapshot.
+    if (entry.name === SNAPSHOT_OWNER_FILE) continue;
     const to = path.join(destination, entry.name);
     try {
       if (entry.isSymbolicLink()) {
@@ -128,37 +133,7 @@ function copyTree(source: string, destination: string, excluded: string): void {
   }
 }
 
-/** Read-only files and directories; Windows mode bits are not POSIX modes. */
-function makeReadOnly(root: string): void {
-  if (process.platform === 'win32') return;
-  const walk = (directory: string): void => {
-    let entries;
-    try {
-      entries = readdirSync(directory, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const entry of entries) {
-      const full = path.join(directory, entry.name);
-      if (entry.isSymbolicLink()) continue;
-      if (entry.isDirectory()) {
-        walk(full);
-        try {
-          chmodSync(full, 0o555);
-        } catch {}
-      } else if (entry.isFile()) {
-        try {
-          chmodSync(full, 0o444);
-        } catch {}
-      }
-    }
-    try {
-      chmodSync(directory, 0o555);
-    } catch {}
-  };
-  walk(root);
-}
-
+/** Manifest of the archived files; the run-owner marker is not a deliverable. */
 function manifestOf(root: string): RoundArtifact[] {
   const artifacts: RoundArtifact[] = [];
   const walk = (directory: string): void => {
@@ -170,6 +145,7 @@ function manifestOf(root: string): RoundArtifact[] {
     }
     for (const entry of entries) {
       if (entry.isSymbolicLink()) continue;
+      if (entry.name === SNAPSHOT_OWNER_FILE) continue;
       const full = path.join(directory, entry.name);
       if (entry.isDirectory()) {
         walk(full);
@@ -188,20 +164,54 @@ function manifestOf(root: string): RoundArtifact[] {
 }
 
 /**
- * Archives a node directory as `.rounds/{round}/` and returns the manifest of
- * the archived files. The destination itself is excluded, so a re-run cannot
- * nest the archive inside itself; an existing archive is reused so a retried
- * return is idempotent.
+ * Archives a node directory under `.rounds/{round}/` and returns the manifest
+ * of the archived files. A snapshot is run-scoped: `.rounds/{round}` is used
+ * for the first snapshot of that round, but a later run that reaches the same
+ * round number is nested under `.rounds/{round}/{runId}` so it can never
+ * overwrite another run's history. The destination itself is excluded, so a
+ * re-run cannot nest the archive inside itself; the same run's retried return
+ * reuses its snapshot so the operation stays idempotent.
  */
-export function snapshotNodeRound(nodeDir: string, round: number): RoundArtifact[] {
-  const snapshotDir = path.join(nodeDir, HISTORY_DIR, String(round));
-  if (!existsSync(snapshotDir)) {
-    const sourceExists = existsSync(nodeDir);
-    mkdirSync(snapshotDir, { recursive: true });
-    if (sourceExists) copyTree(nodeDir, snapshotDir, path.resolve(snapshotDir));
-    makeReadOnly(snapshotDir);
+export function snapshotNodeRound(
+  nodeDir: string,
+  round: number,
+  runId: string,
+): RoundArtifact[] {
+  const base = path.join(nodeDir, HISTORY_DIR, String(round));
+  let snapshotDir = base;
+  if (existsSync(base)) {
+    if (snapshotOwner(base) === runId) return manifestOf(base);
+    const scoped = path.join(base, runId);
+    if (existsSync(scoped)) return manifestOf(scoped);
+    // `.rounds/{round}` belongs to another run (or predates run-scoped
+    // snapshots): keep it intact and nest this run's snapshot beside it.
+    makeWritable(base);
+    snapshotDir = scoped;
   }
+
+  const sourceExists = existsSync(nodeDir);
+  mkdirSync(snapshotDir, { recursive: true });
+  // A run-scoped snapshot nests inside `.rounds/{round}`; exclude that whole
+  // round directory so the other run's archive is not copied into this one.
+  const excluded = snapshotDir === base ? path.resolve(snapshotDir) : path.resolve(base);
+  if (sourceExists) copyTree(nodeDir, snapshotDir, excluded);
+  try {
+    writeFileSync(path.join(snapshotDir, SNAPSHOT_OWNER_FILE), runId, 'utf8');
+  } catch {
+    // The owner marker only affects idempotency; losing it still never
+    // overwrites an existing archive, because the next attempt nests.
+  }
+  makeReadOnly(snapshotDir);
+  if (snapshotDir !== base) makeReadOnly(base);
   return manifestOf(snapshotDir);
+}
+
+function snapshotOwner(snapshotDir: string): string | null {
+  try {
+    return readFileSync(path.join(snapshotDir, SNAPSHOT_OWNER_FILE), 'utf8').trim();
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -299,12 +309,14 @@ function isPlatformPath(relative: string): boolean {
  * and clean every reset node, then compose the target's return package.
  */
 export function archiveReturnRound({
+  runId,
   nodes,
   finishedRound,
   from,
   to,
   reason,
 }: {
+  runId: string;
   nodes: ReturnNodeInput[];
   finishedRound: number;
   from: string;
@@ -313,7 +325,7 @@ export function archiveReturnRound({
 }): ReturnPackage {
   const manifests: Record<string, RoundNodeManifest> = {};
   for (const node of nodes) {
-    const artifacts = snapshotNodeRound(node.dir, finishedRound);
+    const artifacts = snapshotNodeRound(node.dir, finishedRound, runId);
     cleanupDeclaredArtifacts(node.dir, node.specs);
     manifests[node.nodeId] = { artifacts };
   }

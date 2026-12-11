@@ -66,6 +66,7 @@ import {
   ancestorsOf,
   applyEvent,
   createRun,
+  defaultReturnLimit,
   descendantsOf,
   EngineError,
   type NodeState,
@@ -815,6 +816,7 @@ export class RunService {
         type: 'decision.takeover',
         nodeId,
         assignee: assigneeId,
+        by: account.id,
       });
     } catch (error) {
       if (error instanceof BadRequestException) {
@@ -829,6 +831,123 @@ export class RunService {
 
   private decisionNodeSnapshot(node: NodeState): { type: string; status: string } {
     return { type: node.type, status: node.status };
+  }
+
+  /**
+   * §5.7 follow-up: after the run ends, the owner may turn a taken-over node
+   * into a real human node in the draft. Only the run's effective type and
+   * assignee are written; the rest of the graph node is preserved.
+   */
+  async persistTakeover(
+    account: Account,
+    runId: string,
+    nodeId: string,
+  ): Promise<{ graph: Graph }> {
+    const run = await this.load(runId);
+    const project = await this.projects.access(account, run.project_id, true);
+    if (run.state.status !== 'completed' && run.state.status !== 'cancelled') {
+      throw new BadRequestException('运行尚未结束，不能固化接管');
+    }
+    if (project.status !== 'active') {
+      throw new ForbiddenException('项目已归档，只读');
+    }
+    const nodeState = run.state.nodes[nodeId];
+    if (!nodeState || nodeState.type !== 'human' || !nodeState.takeover || !nodeState.assignee) {
+      throw new BadRequestException(`该节点没有可固化的接管：${nodeId}`);
+    }
+    const member = await this.pool.query(
+      'select role from project_members where project_id = $1 and account_id = $2',
+      [run.project_id, nodeState.assignee],
+    );
+    if (!member.rows[0]) {
+      throw new BadRequestException(`接管承担者已不是项目成员：${nodeState.assignee}`);
+    }
+
+    const graph = (project.draft_graph ?? { nodes: [] }) as Graph;
+    const nodes = [...(graph.nodes ?? [])];
+    const index = nodes.findIndex((node) => node.id === nodeId);
+    if (index < 0) throw new BadRequestException(`草稿中不存在节点：${nodeId}`);
+    nodes[index] = { ...nodes[index], type: 'human', assigneeId: nodeState.assignee };
+    const nextGraph: Graph = { ...graph, nodes };
+
+    await this.pool.query('update projects set draft_graph = $2 where id = $1', [
+      run.project_id,
+      JSON.stringify(nextGraph),
+    ]);
+    await this.audit.record(account, 'run.takeover.persist', runId, {
+      nodeId,
+      assigneeId: nodeState.assignee,
+      fromType: nodeState.takeover.fromType,
+      at: nodeState.takeover.at,
+    });
+    return { graph: nextGraph };
+  }
+
+  /**
+   * §9.2: the owner may reassign a ready/running human node of an active run
+   * without ending the run. The previous assignee loses their workspace.
+   */
+  async assignNode(
+    account: Account,
+    runId: string,
+    nodeId: string,
+    body: { assigneeId?: string; reason?: string },
+  ): Promise<{ state: RunState }> {
+    const run = await this.load(runId);
+    await this.projects.access(account, run.project_id, true);
+    if (run.state.status !== 'running' && run.state.status !== 'paused') {
+      throw new BadRequestException(`运行不在进行中：${run.state.status}`);
+    }
+    const assigneeId =
+      typeof body?.assigneeId === 'string' ? body.assigneeId.trim() : '';
+    if (!assigneeId) throw new BadRequestException('转派必须指定承担者');
+
+    const nodeState = run.state.nodes[nodeId];
+    if (!nodeState) throw new NotFoundException('节点不存在');
+    if (nodeState.type !== 'human') {
+      throw new BadRequestException(`只能转派人工节点：${nodeId}`);
+    }
+    if (nodeState.status !== 'ready' && nodeState.status !== 'running') {
+      throw new BadRequestException(`只有待执行或进行中的人工节点可以转派：${nodeId}`);
+    }
+    const member = await this.pool.query(
+      'select role from project_members where project_id = $1 and account_id = $2',
+      [run.project_id, assigneeId],
+    );
+    if (!member.rows[0]) {
+      throw new BadRequestException(`转派承担者必须是项目成员：${assigneeId}`);
+    }
+
+    const graphNode = (run.pipeline.nodes as GraphNode[]).find(
+      (node) => node.id === nodeId,
+    );
+    const previous = nodeState.assignee ?? graphNode?.assigneeId ?? null;
+    const reason = typeof body?.reason === 'string' ? body.reason.trim() : '';
+
+    let state: RunState;
+    try {
+      state = await applyWithRetry(this.pool, runId, {
+        id: randomUUID(),
+        type: 'node.assign',
+        nodeId,
+        assignee: assigneeId,
+      });
+    } catch (error) {
+      if (error instanceof BadRequestException) {
+        throw new BadRequestException('转派失败：运行状态已变化，请刷新后重试');
+      }
+      throw error;
+    }
+    if (previous && previous !== assigneeId) {
+      await this.stopWorkspace(run.project_id, nodeId, 'reassigned');
+    }
+    await this.audit.record(account, 'run.node.assign', runId, {
+      nodeId,
+      before: previous,
+      after: assigneeId,
+      reason,
+    });
+    return { state };
   }
 
   private async recordDecision(
@@ -967,24 +1086,9 @@ export class RunService {
   }
 
   async appendSystem(runId: string, event: Partial<RunEvent> & { type: string }): Promise<RunState> {
-    const before = await this.load(runId);
-    const payload = {
-      ...event,
-      id: typeof event.id === 'string' && event.id ? event.id : randomUUID(),
-    } as RunEvent;
-    const state = await applyWithRetry(this.pool, runId, payload);
-    await this.audit
-      .record(null, 'run.event', runId, {
-        type: payload.type,
-        nodeId: payload.nodeId,
-        source: 'system',
-        before: payload.nodeId
-          ? before.state.nodes[payload.nodeId]?.status
-          : before.state.status,
-        after: payload.nodeId ? state.nodes[payload.nodeId]?.status : state.status,
-      })
-      .catch((error) => console.error('[audit] system event:', error));
-    return state;
+    // One implementation for system-applied events: the free helper already
+    // writes the audit trail and applies the event with optimistic retries.
+    return appendSystemEvent(this.pool, this.audit, runId, event);
   }
 
 
@@ -1114,7 +1218,10 @@ export class RunService {
       // work before the engine increments the round.
       if (returnRequest) {
         await this.stopReturnDescendants(run, returnRequest.to, nodeId, account);
-        const budget = run.state.returnBudget[returnRequest.to] ?? { count: 0, limit: 3 };
+        const budget = run.state.returnBudget[returnRequest.to] ?? {
+          count: 0,
+          limit: defaultReturnLimit(),
+        };
         // An over-limit return does not start a round; its archive is deferred
         // until the owner chooses 加一轮.
         if (budget.count < budget.limit) {
@@ -1268,7 +1375,14 @@ export class RunService {
         specs: graphNode ? await this.artifactSpecsFor(graphNode) : [],
       });
     }
-    const pkg = archiveReturnRound({ nodes, finishedRound, from: fromId, to: toId, reason });
+    const pkg = archiveReturnRound({
+      runId: run.id,
+      nodes,
+      finishedRound,
+      from: fromId,
+      to: toId,
+      reason,
+    });
     await persistReturnPackage(this.pool, run.id, pkg);
     return pkg;
   }
@@ -1476,6 +1590,18 @@ export class RunCoordinator implements OnApplicationBootstrap, OnModuleDestroy {
     });
   }
 
+  /** Shared recovery step: fail the interrupted attempt, then requeue it. */
+  private async requeueInterrupted(
+    runId: string,
+    nodeId: string,
+    label: string,
+    error: string,
+  ): Promise<void> {
+    await this.runs.appendSystem(runId, { type: 'node.fail', nodeId, error });
+    await this.runs.appendSystem(runId, { type: 'node.retry', nodeId });
+    console.log(`[coordinator] requeued interrupted ${label} node ${nodeId} of run ${runId}`);
+  }
+
   async onApplicationBootstrap(): Promise<void> {
     await this.recover();
     await this.flushArchives();
@@ -1544,16 +1670,12 @@ export class RunCoordinator implements OnApplicationBootstrap, OnModuleDestroy {
         }
 
         try {
-          await this.runs.appendSystem(row.id, {
-            type: 'node.fail',
-            nodeId: node.id,
-            error: 'orchestrator restarted while the node was running',
-          });
-          await this.runs.appendSystem(row.id, {
-            type: 'node.retry',
-            nodeId: node.id,
-          });
-          console.log(`[coordinator] requeued interrupted agent node ${node.id} of run ${row.id}`);
+          await this.requeueInterrupted(
+            row.id,
+            node.id,
+            'agent',
+            '编排器重启时节点仍在运行',
+          );
         } catch (error) {
           console.error('[coordinator] recover:', error);
         }
@@ -1574,13 +1696,12 @@ export class RunCoordinator implements OnApplicationBootstrap, OnModuleDestroy {
               'coordinator',
             );
           }
-          await this.runs.appendSystem(row.id, {
-            type: 'node.fail',
-            nodeId: node.id,
-            error: 'orchestrator restarted while the tool node was running',
-          });
-          await this.runs.appendSystem(row.id, { type: 'node.retry', nodeId: node.id });
-          console.log(`[coordinator] requeued interrupted tool node ${node.id} of run ${row.id}`);
+          await this.requeueInterrupted(
+            row.id,
+            node.id,
+            'tool',
+            '编排器重启时工具节点仍在运行',
+          );
         } catch (error) {
           console.error('[coordinator] recover tool node:', error);
         }
@@ -1596,13 +1717,12 @@ export class RunCoordinator implements OnApplicationBootstrap, OnModuleDestroy {
         );
         if (branchMode(graphNode) === 'agent') continue;
         try {
-          await this.runs.appendSystem(row.id, {
-            type: 'node.fail',
-            nodeId: node.id,
-            error: 'orchestrator restarted while the branch node was evaluating',
-          });
-          await this.runs.appendSystem(row.id, { type: 'node.retry', nodeId: node.id });
-          console.log(`[coordinator] requeued interrupted branch node ${node.id} of run ${row.id}`);
+          await this.requeueInterrupted(
+            row.id,
+            node.id,
+            'branch',
+            '编排器重启时判断节点仍在求值',
+          );
         } catch (error) {
           console.error('[coordinator] recover branch node:', error);
         }
@@ -2268,6 +2388,25 @@ export class RunsController {
     },
   ): Promise<{ state: RunState }> {
     return this.runs.decide(request.account, id, body);
+  }
+
+  @Post('runs/:id/nodes/:nodeId/persist-takeover')
+  persistTakeover(
+    @Req() request: { account: Account },
+    @Param('id') id: string,
+    @Param('nodeId') nodeId: string,
+  ): Promise<{ graph: Graph }> {
+    return this.runs.persistTakeover(request.account, id, nodeId);
+  }
+
+  @Post('runs/:id/nodes/:nodeId/assign')
+  assignNode(
+    @Req() request: { account: Account },
+    @Param('id') id: string,
+    @Param('nodeId') nodeId: string,
+    @Body() body: { assigneeId?: string; reason?: string },
+  ): Promise<{ state: RunState }> {
+    return this.runs.assignNode(request.account, id, nodeId, body);
   }
 
   @Post('runs/:id/nodes/:nodeId/cancel')

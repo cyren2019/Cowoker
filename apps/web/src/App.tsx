@@ -537,6 +537,44 @@ function ProjectPage({ account, projectId }: { account: Account; projectId: stri
     }
   };
 
+  const assignNode = async (nodeId: string, assigneeId: string): Promise<boolean> => {
+    if (!run) return false;
+    setBusy(true);
+    setError('');
+    setMessage('');
+    try {
+      const result = await api.assignNode(run.id, nodeId, assigneeId);
+      applyRunState(result.state);
+      const name = graph.nodes.find((node) => node.id === nodeId)?.name ?? nodeId;
+      setMessage(`已转派节点 ${name}`);
+      return true;
+    } catch (caught: any) {
+      setError(caught.message);
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const persistTakeover = async (nodeId: string): Promise<boolean> => {
+    if (!run) return false;
+    setBusy(true);
+    setError('');
+    setMessage('');
+    try {
+      const result = await api.persistTakeover(run.id, nodeId);
+      setGraph(result.graph);
+      const name = graph.nodes.find((node) => node.id === nodeId)?.name ?? nodeId;
+      setMessage(`已将 ${name} 永久改为人工节点`);
+      return true;
+    } catch (caught: any) {
+      setError(caught.message);
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const decide = async (body: DecisionBody): Promise<boolean> => {
     if (!run) return false;
     setBusy(true);
@@ -686,6 +724,8 @@ function ProjectPage({ account, projectId }: { account: Account; projectId: stri
           onControl={controlRun}
           onCancelNode={stopNode}
           onDecision={decide}
+          onPersistTakeover={persistTakeover}
+          onAssignNode={assignNode}
         />
         <div className="card">
           <div className="section-head"><h3>项目成员</h3></div>

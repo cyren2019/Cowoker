@@ -31,6 +31,15 @@ export interface Pipeline {
   nodes: PipelineNode[];
 }
 
+export interface NodeTakeover {
+  /** Effective type before the takeover (normally `agent`). */
+  fromType: string;
+  /** ISO timestamp of the decision. */
+  at: string;
+  /** Account that made the takeover decision. */
+  by: string;
+}
+
 export interface NodeState {
   id: string;
   type: string;
@@ -46,6 +55,8 @@ export interface NodeState {
    * nodes that still use the graph's assignment.
    */
   assignee?: string;
+  /** Run-scoped takeover metadata (§5.7), used to offer "persist" later. */
+  takeover?: NodeTakeover;
   error?: string;
   /** A preflight/auth failure the owner can retry without opening a decision. */
   retryable?: boolean;
@@ -93,6 +104,8 @@ export interface RunEvent {
   return?: { to: string; reason?: string };
   /** Takeover target member (decision.takeover). */
   assignee?: string;
+  /** Account that initiated a decision, recorded in takeover metadata. */
+  by?: string;
   error?: string;
   retryable?: boolean;
   [key: string]: unknown;
@@ -256,7 +269,7 @@ function updateRun(state: RunState): void {
 }
 
 function applyReturn(state: RunState, fromId: string, toId: string, reason: string): void {
-  const budget = state.returnBudget[toId] ?? { count: 0, limit: 3 };
+  const budget = state.returnBudget[toId] ?? fallbackBudget();
   budget.count += 1;
   state.returnBudget[toId] = budget;
 
@@ -287,7 +300,7 @@ function processReturn(state: RunState, fromId: string, toId: string, reason: st
     );
   }
 
-  const budget = state.returnBudget[toId] ?? { count: 0, limit: 3 };
+  const budget = state.returnBudget[toId] ?? fallbackBudget();
   if (budget.count >= budget.limit) {
     state.pendingReturn = { from: fromId, to: toId, reason };
     state.status = 'awaiting_decision';
@@ -400,6 +413,25 @@ function mutate(state: RunState, event: RunEvent): void {
       delete node.jobId;
       return;
     }
+    case 'node.assign': {
+      ensure(
+        state.status === 'running' || state.status === 'paused',
+        `cannot assign while ${state.status}`,
+      );
+      const nodeId = event.nodeId;
+      ensure(nodeId, 'nodeId required');
+      ensure(typeof event.assignee === 'string' && event.assignee, 'assignee required');
+      const node = getNode(state, nodeId);
+      ensure(node.type === 'human', `node ${node.id} is not a human node`);
+      ensure(
+        node.status === 'ready' || node.status === 'running',
+        `node ${node.id} is ${node.status}, not ready or running`,
+      );
+      node.assignee = event.assignee;
+      delete node.error;
+      delete node.retryable;
+      return;
+    }
     case 'node.cancel': {
       const nodeId = event.nodeId;
       ensure(nodeId, 'nodeId required');
@@ -437,7 +469,7 @@ function mutate(state: RunState, event: RunEvent): void {
       ensure(state.status === 'awaiting_decision', `cannot add round while ${state.status}`);
       const pending = state.pendingReturn;
       ensure(pending, 'no pending return');
-      const budget = state.returnBudget[pending.to] ?? { count: 0, limit: 3 };
+      const budget = state.returnBudget[pending.to] ?? fallbackBudget();
       budget.limit += 1;
       state.returnBudget[pending.to] = budget;
       state.status = 'running';
@@ -465,6 +497,11 @@ function mutate(state: RunState, event: RunEvent): void {
 
       node.type = 'human';
       node.assignee = event.assignee;
+      node.takeover = {
+        fromType: 'agent',
+        at: new Date().toISOString(),
+        by: typeof event.by === 'string' && event.by ? event.by : event.assignee,
+      };
       node.status = node.deps.every((dep) =>
         ['done', 'skipped'].includes(state.nodes[dep].status),
       )
@@ -483,7 +520,19 @@ function mutate(state: RunState, event: RunEvent): void {
   }
 }
 
-const DEFAULT_RETURN_LIMIT = 3;
+export const DEFAULT_RETURN_LIMIT = 3;
+
+/** The v1 default budget, overridable process-wide by `RETURN_BUDGET_LIMIT`. */
+export function defaultReturnLimit(): number {
+  const env = Number(process.env.RETURN_BUDGET_LIMIT);
+  if (Number.isInteger(env) && env > 0) return env;
+  return DEFAULT_RETURN_LIMIT;
+}
+
+/** Shorthand for a legacy state that has no budget entry yet. */
+function fallbackBudget(): ReturnBudget {
+  return { count: 0, limit: defaultReturnLimit() };
+}
 
 /**
  * Node override wins, then RETURN_BUDGET_LIMIT, then the v1 default of 3.
@@ -499,9 +548,7 @@ function returnLimitFor(node: PipelineNode): number {
     );
     return node.returnLimit;
   }
-  const env = Number(process.env.RETURN_BUDGET_LIMIT);
-  if (Number.isInteger(env) && env > 0) return env;
-  return DEFAULT_RETURN_LIMIT;
+  return defaultReturnLimit();
 }
 
 export function createRun({

@@ -39,7 +39,10 @@ describe('decision.takeover', () => {
     expect(state.nodes.A.status).toBe('failed');
     expect(state.nodes.A.error).toBe('会话异常');
 
-    state = applyEvent(state, ev('decision.takeover', { nodeId: 'A', assignee: 'member-1' }));
+    state = applyEvent(
+      state,
+      ev('decision.takeover', { nodeId: 'A', assignee: 'member-1', by: 'owner-1' }),
+    );
 
     expect(state.status).toBe('running');
     expect(state.pendingReturn).toBeNull();
@@ -48,7 +51,9 @@ describe('decision.takeover', () => {
       type: 'human',
       assignee: 'member-1',
       status: 'ready',
+      takeover: { fromType: 'agent', by: 'owner-1' },
     });
+    expect(typeof state.nodes.A.takeover?.at).toBe('string');
     expect(state.nodes.A.error).toBeUndefined();
     expect(state.nodes.A.retryable).toBeUndefined();
     expect(state.nodes.A.jobId).toBeUndefined();

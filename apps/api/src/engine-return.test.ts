@@ -54,6 +54,31 @@ describe('return budget configuration', () => {
     expect(state.returnBudget.B.limit).toBe(5);
   });
 
+  it('applies RETURN_BUDGET_LIMIT to a legacy stored state missing a budget entry', () => {
+    vi.stubEnv('RETURN_BUDGET_LIMIT', '2');
+    let state = createRun({
+      runId: 'r1',
+      projectId: 'p1',
+      pipeline: { nodes: [node('A', 'agent'), node('R', 'human', ['A'])] },
+    });
+    // Older states may lack the derived per-target budget; the engine must
+    // fall back to the same configured default as a fresh run.
+    const legacy = JSON.parse(JSON.stringify(state)) as typeof state;
+    delete legacy.returnBudget.A;
+
+    state = applyEvent(legacy, { id: 'start-A', type: 'node.start', nodeId: 'A' });
+    state = applyEvent(state, { id: 'done-A', type: 'node.done', nodeId: 'A' });
+    state = applyEvent(state, { id: 'start-R', type: 'node.start', nodeId: 'R' });
+    state = applyEvent(state, {
+      id: 'return-R',
+      type: 'node.done',
+      nodeId: 'R',
+      return: { to: 'A', reason: 'rework' },
+    });
+
+    expect(state.returnBudget.A).toEqual({ count: 1, limit: 2 });
+  });
+
   it('rejects a non-positive or non-integer returnLimit', () => {
     for (const returnLimit of [0, -1, 1.5, '2']) {
       expect(() =>

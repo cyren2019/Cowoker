@@ -120,6 +120,7 @@ const graph = {
 interface Options {
   state: RunState;
   pipeline?: unknown;
+  draftGraph?: unknown;
   runtime?: AgentRuntime;
   workspaces?: any;
   toolJobs?: any;
@@ -143,6 +144,11 @@ function setup(options: Options) {
   };
   let roundRows = [...(options.roundRows ?? [])];
   const members = new Set(options.members ?? ['member-1']);
+  let project: any = {
+    id: 'p1',
+    status: 'active',
+    draft_graph: options.draftGraph ?? pipeline,
+  };
 
   const client = {
     query: vi.fn(async (sql: string, values?: unknown[]) => {
@@ -196,6 +202,11 @@ function setup(options: Options) {
       if (sql.includes('from project_members')) {
         return { rows: members.has(String(values?.[1])) ? [{ role: 'member' }] : [] };
       }
+      if (sql.includes('select draft_graph')) return { rows: [project] };
+      if (sql.includes('update projects set draft_graph')) {
+        project = { ...project, draft_graph: JSON.parse(String(values?.[1])) };
+        return { rows: [], rowCount: 1 };
+      }
       if (sql.includes('from role_grants')) {
         return { rows: options.grant === false ? [] : [{ '?column?': 1 }] };
       }
@@ -207,10 +218,10 @@ function setup(options: Options) {
 
   const projects = {
     access: vi.fn(async (account: any, _projectId: string, write = false) => {
-      if (account.isAdmin || account.id === 'owner') return {};
+      if (account.isAdmin || account.id === 'owner') return project;
       if (account.id === 'member-1') {
         if (write) throw new ForbiddenException('需要项目负责人权限');
-        return {};
+        return project;
       }
       throw new ForbiddenException('无权访问该项目');
     }),
@@ -251,6 +262,7 @@ function setup(options: Options) {
     runtime,
     workspaces,
     toolJobs,
+    getProject: () => project,
     getRun: () => current,
     getState: () => current.state,
     getRoundRows: () => roundRows,
@@ -474,6 +486,166 @@ describe('decision: takeover', () => {
     expect(result.state.nodes.A.status).toBe('done');
     expect(result.state.status).toBe('completed');
     expect(workspaces.stop).toHaveBeenCalledWith('p1', 'A', 'submitted');
+  });
+});
+
+describe('persist a takeover into the draft', () => {
+  const takeoverPipeline = {
+    nodes: [
+      {
+        id: 'A',
+        type: 'agent',
+        name: '分析',
+        deps: [],
+        roleCardVersionId: 'card-version-1',
+        artifactSpecs: [{ name: '交付', glob: 'out.md', required: true }],
+      },
+    ],
+  };
+
+  function completedTakenOverState(): RunState {
+    let state = failedState(takeoverPipeline.nodes as any);
+    state = applyEvent(state, {
+      id: 'take-A',
+      type: 'decision.takeover',
+      nodeId: 'A',
+      assignee: 'member-1',
+      by: 'owner',
+    });
+    return complete(state, 'A');
+  }
+
+  it('turns the draft node into an assigned human node and audits the decision', async () => {
+    const { service, audit, getProject } = setup({
+      state: completedTakenOverState(),
+      pipeline: takeoverPipeline,
+      draftGraph: takeoverPipeline,
+    });
+
+    const result = await service.persistTakeover(owner, 'run-1', 'A');
+
+    const draft = getProject().draft_graph;
+    expect(draft.nodes[0]).toMatchObject({
+      id: 'A',
+      type: 'human',
+      assigneeId: 'member-1',
+      name: '分析',
+      roleCardVersionId: 'card-version-1',
+    });
+    expect(result.graph.nodes[0]).toMatchObject({ type: 'human', assigneeId: 'member-1' });
+    expect(audit.record).toHaveBeenCalledWith(
+      owner,
+      'run.takeover.persist',
+      'run-1',
+      expect.objectContaining({ nodeId: 'A', assigneeId: 'member-1' }),
+    );
+  });
+
+  it('rejects members, non-terminal runs and nodes without takeover metadata', async () => {
+    const completed = setup({
+      state: completedTakenOverState(),
+      pipeline: takeoverPipeline,
+      draftGraph: takeoverPipeline,
+    });
+    await expect(
+      completed.service.persistTakeover(member, 'run-1', 'A'),
+    ).rejects.toThrow(/项目负责人/);
+
+    const active = setup({
+      state: failedState(takeoverPipeline.nodes as any),
+      pipeline: takeoverPipeline,
+      draftGraph: takeoverPipeline,
+    });
+    await expect(active.service.persistTakeover(owner, 'run-1', 'A')).rejects.toThrow(
+      /尚未结束/,
+    );
+
+    let humanState = createRun({
+      runId: 'run-1',
+      projectId: 'p1',
+      pipeline: { nodes: [{ id: 'H', type: 'human', deps: [], assigneeId: 'member-1' }] } as any,
+    });
+    humanState = complete(humanState, 'H');
+    const plain = setup({
+      state: humanState,
+      pipeline: { nodes: [{ id: 'H', type: 'human', deps: [], assigneeId: 'member-1' }] },
+      draftGraph: { nodes: [{ id: 'H', type: 'human', deps: [], assigneeId: 'member-1' }] },
+    });
+    await expect(plain.service.persistTakeover(owner, 'run-1', 'H')).rejects.toThrow(
+      /接管/,
+    );
+  });
+});
+
+describe('assign an active human node', () => {
+  const humanPipeline = {
+    nodes: [{ id: 'H', type: 'human', deps: [], assigneeId: 'member-1' }],
+  };
+
+  function runningHumanState(): RunState {
+    let state = createRun({
+      runId: 'run-1',
+      projectId: 'p1',
+      pipeline: humanPipeline as any,
+    });
+    return applyEvent(state, { id: 'start-H', type: 'node.start', nodeId: 'H' });
+  }
+
+  it('reassigns the node, stops the previous workspace and audits the change', async () => {
+    const { service, getState, workspaces, audit } = setup({
+      state: runningHumanState(),
+      pipeline: humanPipeline,
+      members: ['member-1', 'member-2'],
+    });
+
+    const result = await service.assignNode(owner, 'run-1', 'H', {
+      assigneeId: 'member-2',
+      reason: '原承担者请假',
+    });
+
+    expect(result.state.nodes.H).toMatchObject({ type: 'human', assignee: 'member-2' });
+    expect(getState().nodes.H.assignee).toBe('member-2');
+    expect(workspaces.stop).toHaveBeenCalledWith('p1', 'H', 'reassigned');
+    expect(audit.record).toHaveBeenCalledWith(
+      owner,
+      'run.node.assign',
+      'run-1',
+      expect.objectContaining({
+        nodeId: 'H',
+        before: 'member-1',
+        after: 'member-2',
+        reason: '原承担者请假',
+      }),
+    );
+  });
+
+  it('rejects members, non-members and non-human or terminal nodes', async () => {
+    const { service } = setup({
+      state: runningHumanState(),
+      pipeline: humanPipeline,
+      members: ['member-1', 'member-2'],
+    });
+
+    await expect(
+      service.assignNode(member, 'run-1', 'H', { assigneeId: 'member-2' }),
+    ).rejects.toThrow(/项目负责人/);
+    await expect(
+      service.assignNode(owner, 'run-1', 'H', { assigneeId: 'stranger' }),
+    ).rejects.toThrow(/项目成员/);
+
+    let agentState = createRun({
+      runId: 'run-1',
+      projectId: 'p1',
+      pipeline: { nodes: [{ id: 'A', type: 'agent', deps: [] }] } as any,
+    });
+    agentState = applyEvent(agentState, { id: 'start-A', type: 'node.start', nodeId: 'A' });
+    const agentSetup = setup({
+      state: agentState,
+      pipeline: { nodes: [{ id: 'A', type: 'agent', deps: [] }] },
+    });
+    await expect(
+      agentSetup.service.assignNode(owner, 'run-1', 'A', { assigneeId: 'member-1' }),
+    ).rejects.toThrow(/人工节点/);
   });
 });
 

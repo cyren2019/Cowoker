@@ -541,6 +541,19 @@ export class FakeAgentRuntime implements AgentRuntime {
       `# ${execution.nodeName}\n\nFake harness output at ${new Date().toISOString()}\n`,
       'utf8',
     );
+    // Fake mode cannot run real work, so for literal declared paths (no glob
+    // metacharacters) it writes a deterministic placeholder. That keeps
+    // acceptance flows such as `case-matrix.yaml` satisfiable without a real
+    // harness, while wildcard specs remain unsatisfied as documented.
+    for (const spec of execution.artifactSpecs) {
+      if (!spec.glob || /[*?[]/.test(spec.glob)) continue;
+      const segments = spec.glob.replace(/\\/g, '/').split('/');
+      if (path.isAbsolute(spec.glob) || segments.includes('..')) continue;
+      const file = path.join(execution.nodeDir, ...segments);
+      if (existsSync(file)) continue;
+      mkdirSync(path.dirname(file), { recursive: true });
+      writeFileSync(file, `# fake artifact: ${spec.glob}\n`, 'utf8');
+    }
     return { ok: true, summary: 'fake harness completed' };
   }
 

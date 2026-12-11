@@ -28,6 +28,33 @@ const run = (pipeline: Pipeline): RunState =>
 
 const apply = (state: RunState, event: RunEvent): RunState => applyEvent(state, event);
 
+describe('node.assign', () => {
+  it('reassigns a ready human node and clears its retryable error', () => {
+    let state = run({ nodes: [node('H', 'human')] });
+    state = apply(state, ev('node.assign', { nodeId: 'H', assignee: 'member-2' }));
+
+    expect(state.nodes.H).toMatchObject({ assignee: 'member-2', status: 'ready' });
+    expect(state.nodes.H.error).toBeUndefined();
+    expect(state.nodes.H.retryable).toBeUndefined();
+  });
+
+  it('reassigns a running human node and rejects non-human or terminal nodes', () => {
+    let state = run({
+      nodes: [node('A', 'agent'), node('H', 'human'), node('R', 'human', ['A'])],
+    });
+    state = apply(state, ev('node.start', { nodeId: 'H' }));
+    state = apply(state, ev('node.assign', { nodeId: 'H', assignee: 'member-2' }));
+    expect(state.nodes.H.assignee).toBe('member-2');
+
+    expect(() =>
+      apply(state, ev('node.assign', { nodeId: 'A', assignee: 'member-2' })),
+    ).toThrow(/not a human node/);
+    expect(() =>
+      apply(state, ev('node.assign', { nodeId: 'R', assignee: 'member-2' })),
+    ).toThrow(/not ready or running/);
+  });
+});
+
 describe('run engine', () => {
   it('gates linear nodes and completes the run', () => {
     let state = run({

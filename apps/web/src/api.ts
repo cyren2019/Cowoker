@@ -122,6 +122,15 @@ export const api = {
     request<{ state: any }>(`/runs/${runId}/nodes/${nodeId}/cancel`, {
       method: 'POST',
     }),
+  assignNode: (runId: string, nodeId: string, assigneeId: string, reason = '') =>
+    request<{ state: any }>(`/runs/${runId}/nodes/${nodeId}/assign`, {
+      method: 'POST',
+      body: JSON.stringify({ assigneeId, reason }),
+    }),
+  persistTakeover: (runId: string, nodeId: string) =>
+    request<{ graph: Graph }>(`/runs/${runId}/nodes/${nodeId}/persist-takeover`, {
+      method: 'POST',
+    }),
   decide: (
     runId: string,
     body: {

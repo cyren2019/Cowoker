@@ -79,7 +79,7 @@ describe('snapshotNodeRound', () => {
     write(root, '.pi/settings.json', '{}');
     write(root, '.rounds/1/old.md', 'previous');
 
-    const artifacts = snapshotNodeRound(root, 2);
+    const artifacts = snapshotNodeRound(root, 2, 'run-1');
 
     const expectArtifacts = [
       { path: '.cowoker/memory/memo.md', size: 8, sha256: sha256('remember') },
@@ -101,7 +101,7 @@ describe('snapshotNodeRound', () => {
     const root = tempRoot();
     write(root, 'result.md', 'x');
 
-    snapshotNodeRound(root, 1);
+    snapshotNodeRound(root, 1, 'run-1');
 
     if (process.platform !== 'win32') {
       const file = statSync(path.join(root, '.rounds', '1', 'result.md'));
@@ -114,10 +114,10 @@ describe('snapshotNodeRound', () => {
   it('is idempotent: an existing snapshot is not rebuilt or nested into itself', () => {
     const root = tempRoot();
     write(root, 'a.md', 'one');
-    const first = snapshotNodeRound(root, 1);
+    const first = snapshotNodeRound(root, 1, 'run-1');
     write(root, 'a.md', 'changed after the snapshot');
 
-    const second = snapshotNodeRound(root, 1);
+    const second = snapshotNodeRound(root, 1, 'run-1');
 
     expect(second).toEqual(first);
     expect(readFileSync(path.join(root, '.rounds', '1', 'a.md'), 'utf8')).toBe('one');
@@ -126,8 +126,45 @@ describe('snapshotNodeRound', () => {
 
   it('tolerates a missing node directory', () => {
     const root = path.join(tempRoot(), 'missing');
-    expect(snapshotNodeRound(root, 1)).toEqual([]);
+    expect(snapshotNodeRound(root, 1, 'run-1')).toEqual([]);
     expect(existsSync(path.join(root, '.rounds', '1'))).toBe(true);
+  });
+
+  it('never overwrites another run snapshot for the same round', () => {
+    const root = tempRoot();
+    write(root, 'a.md', 'run-one');
+    const first = snapshotNodeRound(root, 1, 'run-1');
+    write(root, 'a.md', 'run-two');
+
+    const second = snapshotNodeRound(root, 1, 'run-2');
+
+    expect(first).toEqual([{ path: 'a.md', size: 7, sha256: sha256('run-one') }]);
+    expect(second).toEqual([{ path: 'a.md', size: 7, sha256: sha256('run-two') }]);
+    expect(readFileSync(path.join(root, '.rounds', '1', 'a.md'), 'utf8')).toBe('run-one');
+    expect(readFileSync(path.join(root, '.rounds', '1', 'run-2', 'a.md'), 'utf8')).toBe(
+      'run-two',
+    );
+    // A retried snapshot for the same run reuses its run-scoped directory.
+    expect(snapshotNodeRound(root, 1, 'run-2')).toEqual(second);
+    expect(readFileSync(path.join(root, '.rounds', '1', 'run-2', 'a.md'), 'utf8')).toBe(
+      'run-two',
+    );
+  });
+
+  it('treats a legacy snapshot without an owner marker as another run’s archive', () => {
+    const root = tempRoot();
+    write(root, 'a.md', 'legacy');
+    write(root, '.rounds/1/a.md', 'legacy-archive');
+
+    const artifacts = snapshotNodeRound(root, 1, 'run-new');
+
+    expect(artifacts).toEqual([{ path: 'a.md', size: 6, sha256: sha256('legacy') }]);
+    expect(readFileSync(path.join(root, '.rounds', '1', 'a.md'), 'utf8')).toBe(
+      'legacy-archive',
+    );
+    expect(readFileSync(path.join(root, '.rounds', '1', 'run-new', 'a.md'), 'utf8')).toBe(
+      'legacy',
+    );
   });
 });
 
@@ -217,6 +254,7 @@ describe('archiveReturnRound', () => {
     write(child, 'aux.txt', 'child aux');
 
     const pkg = archiveReturnRound({
+      runId: 'run-1',
       finishedRound: 2,
       from: 'R',
       to: 'A',

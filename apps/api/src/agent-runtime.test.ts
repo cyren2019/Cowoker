@@ -166,6 +166,33 @@ describe('FakeAgentRuntime', () => {
     expect(content).toContain('Fake harness output');
   });
 
+  it('creates deterministic placeholders for literal artifact globs', async () => {
+    const runtime = new FakeAgentRuntime({ delayMs: 0 });
+    const input = execution({
+      artifactSpecs: [
+        { name: '用例矩阵', glob: 'case-matrix.yaml', required: true },
+        { name: '参数', glob: 'inputs/params.json', required: true },
+        { name: '已有产物', glob: 'agent-output.md', required: true },
+        { name: '通配产物', glob: 'results/*.md', required: true },
+      ],
+    });
+
+    await runtime.execute(input);
+
+    expect(readFileSync(path.join(input.nodeDir, 'case-matrix.yaml'), 'utf8')).toBe(
+      '# fake artifact: case-matrix.yaml\n',
+    );
+    expect(readFileSync(path.join(input.nodeDir, 'inputs/params.json'), 'utf8')).toBe(
+      '# fake artifact: inputs/params.json\n',
+    );
+    // The agent output written above is never overwritten by a placeholder.
+    expect(readFileSync(path.join(input.nodeDir, 'agent-output.md'), 'utf8')).toContain(
+      'Fake harness output',
+    );
+    // Globs are not literal paths, so fake mode cannot guess a placeholder.
+    expect(existsSync(path.join(input.nodeDir, 'results'))).toBe(false);
+  });
+
   it('stops a delayed fake session when cancelled', async () => {
     const runtime = new FakeAgentRuntime({ delayMs: 30_000 });
     const input = execution();
