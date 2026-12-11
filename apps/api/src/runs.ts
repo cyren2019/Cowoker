@@ -397,6 +397,9 @@ export class RunService {
 
   async create(account: Account, projectId: string): Promise<any> {
     const project = await this.projects.access(account, projectId, true);
+    if (project?.status && project.status !== 'active') {
+      throw new ForbiddenException('项目已归档，只读');
+    }
     const graph = validateGraph(project.draft_graph);
     await this.validateRunInput(projectId, graph);
 

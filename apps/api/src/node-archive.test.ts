@@ -13,6 +13,9 @@ import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const root = mkdtempSync(path.join(os.tmpdir(), 'cowoker-node-archive-'));
 vi.stubEnv('DATA_DIR', root);
+// The module graph (Nest decorators, projects, runs) is large; importing it
+// once under parallel suite load can exceed the default 5s per-test budget.
+vi.setConfig({ testTimeout: 20_000 });
 
 beforeEach(() => {
   rmSync(path.join(root, 'projects'), { recursive: true, force: true });
@@ -227,12 +230,26 @@ class ArchiveDb {
   }
 }
 
+let loaded: Promise<{
+  paths: typeof import('./paths');
+  NodeArchiveService: typeof import('./node-archive').NodeArchiveService;
+  ProjectService: typeof import('./projects').ProjectService;
+}> | undefined;
+
+async function loadModules() {
+  loaded ??= (async () => {
+    vi.stubEnv('DATA_DIR', root);
+    vi.resetModules();
+    const paths = await import('./paths');
+    const { NodeArchiveService } = await import('./node-archive');
+    const { ProjectService } = await import('./projects');
+    return { paths, NodeArchiveService, ProjectService };
+  })();
+  return loaded;
+}
+
 async function setup() {
-  vi.stubEnv('DATA_DIR', root);
-  vi.resetModules();
-  const paths = await import('./paths');
-  const { NodeArchiveService } = await import('./node-archive');
-  const { ProjectService } = await import('./projects');
+  const { paths, NodeArchiveService, ProjectService } = await loadModules();
 
   const db = new ArchiveDb();
   const audit = {

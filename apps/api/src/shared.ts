@@ -326,7 +326,10 @@ export class SharedDirectoryService {
       throw new BadRequestException('文件过大');
     }
 
-    await this.projects.access(account, projectId);
+    const project: any = await this.projects.access(account, projectId);
+    if (project?.status && project.status !== 'active') {
+      throw new ForbiddenException('项目已归档，只读');
+    }
     if ((await this.roleFor(account, projectId)) === 'admin') {
       throw new ForbiddenException('共享目录对管理员只读');
     }
