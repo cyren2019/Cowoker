@@ -40,6 +40,7 @@ import {
 import { AuditService } from './audit';
 import { recordAuditSafely } from './audit-sink';
 import type { Account } from './auth';
+import { evaluateBranchNode, writeDecisionArtifact } from './branch';
 import { stopHarnessContainersForNode } from './container-cleanup';
 import type { ContainerRunner } from './container-runner';
 import {
@@ -1015,6 +1016,7 @@ export class RunCoordinator implements OnApplicationBootstrap, OnModuleDestroy {
   private timer?: NodeJS.Timeout;
   private readonly inFlight = new Set<string>();
   private readonly toolInFlight = new Set<string>();
+  private readonly branchInFlight = new Set<string>();
   private readonly activeByProject = new Map<string, number>();
   private readonly readyOrder = new Map<string, number>();
   private readonly limits = agentConcurrencyLimits();
@@ -1149,6 +1151,23 @@ export class RunCoordinator implements OnApplicationBootstrap, OnModuleDestroy {
           console.error('[coordinator] recover tool node:', error);
         }
       }
+
+      // A branch evaluation is fast and side-effect-free apart from its
+      // decision artifact; requeue it so a restart cannot strand `running`.
+      for (const node of Object.values(state.nodes)) {
+        if (node.type !== 'branch' || node.status !== 'running') continue;
+        try {
+          await this.runs.appendSystem(row.id, {
+            type: 'node.fail',
+            nodeId: node.id,
+            error: 'orchestrator restarted while the branch node was evaluating',
+          });
+          await this.runs.appendSystem(row.id, { type: 'node.retry', nodeId: node.id });
+          console.log(`[coordinator] requeued interrupted branch node ${node.id} of run ${row.id}`);
+        } catch (error) {
+          console.error('[coordinator] recover branch node:', error);
+        }
+      }
     }
 
     // Accepted jobs recorded before the restart keep polling.
@@ -1163,6 +1182,7 @@ export class RunCoordinator implements OnApplicationBootstrap, OnModuleDestroy {
     );
     const candidates: AgentCandidate[] = [];
     const toolCandidates: ToolCandidate[] = [];
+    const branchWork: Array<{ run: RunRecord; nodeId: string }> = [];
     let waitingExternal = 0;
     const waitingKeys = new Set<string>();
     const work = new Map<
@@ -1178,6 +1198,13 @@ export class RunCoordinator implements OnApplicationBootstrap, OnModuleDestroy {
           waitingKeys.add(`${run.id}:${node.id}`);
         }
         if (node.status !== 'ready') continue;
+        if (node.type === 'branch') {
+          // Branch evaluation is synchronous and cheap; it does not queue on
+          // the agent or external-job limits.
+          const key = `${run.id}:${node.id}`;
+          if (!this.branchInFlight.has(key)) branchWork.push({ run, nodeId: node.id });
+          continue;
+        }
         if (node.type !== 'agent' && node.type !== 'tool') continue;
         const isTool = node.type === 'tool';
         const key = `${run.id}:${node.id}`;
@@ -1242,6 +1269,61 @@ export class RunCoordinator implements OnApplicationBootstrap, OnModuleDestroy {
         .start(toolRunView(item.run), item.nodeId)
         .catch((error) => console.error('[coordinator] tool submit:', error))
         .finally(() => this.toolInFlight.delete(key));
+    }
+
+    for (const item of branchWork) {
+      const key = `${item.run.id}:${item.nodeId}`;
+      if (this.branchInFlight.has(key)) continue;
+
+      this.branchInFlight.add(key);
+      try {
+        await this.evaluateBranch(item.run, item.nodeId);
+      } catch (error) {
+        console.error('[coordinator] branch:', error);
+      } finally {
+        this.branchInFlight.delete(key);
+      }
+    }
+  }
+
+  /**
+   * Evaluates a ready branch node, writes its decision deliverable and records
+   * the `selected` target. An evaluation failure fails the node with the
+   * formula's readable error; no default branch is ever taken.
+   */
+  private async evaluateBranch(run: RunRecord, nodeId: string): Promise<void> {
+    const graphNode = (run.pipeline.nodes as GraphNode[]).find((item) => item.id === nodeId);
+    if (!graphNode) return;
+
+    try {
+      await this.runs.appendSystem(run.id, { type: 'node.start', nodeId });
+    } catch (error) {
+      // Another transition already owns the node; the next tick re-reads it.
+      console.error('[coordinator] branch start:', error);
+      return;
+    }
+
+    try {
+      const decision = evaluateBranchNode({
+        node: graphNode,
+        graph: { nodes: run.pipeline.nodes as GraphNode[] },
+        state: run.state,
+      });
+      writeDecisionArtifact(nodeDirectory(run.project_id, nodeId), decision);
+      await this.runs.appendSystem(run.id, {
+        type: 'node.done',
+        nodeId,
+        selected: decision.selected,
+        note: decision.reason,
+        pass: decision.pass,
+      });
+    } catch (error) {
+      const message = errorMessage(error);
+      try {
+        await this.runs.appendSystem(run.id, { type: 'node.fail', nodeId, error: message });
+      } catch (failure) {
+        console.error('[coordinator] branch fail:', failure);
+      }
     }
   }
 

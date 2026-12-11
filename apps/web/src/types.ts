@@ -78,6 +78,14 @@ export interface GraphNode {
   deadline?: string | null;
   /** Node-level override of the role card's output declaration. */
   artifactSpecs?: OutputSpec[];
+  /** Branch evaluation mode; `formula` is the v1 default. */
+  mode?: 'formula' | 'agent';
+  /** Restricted formula over the `nodes.*` / `env.*` namespace. */
+  formula?: string;
+  /** Boolean verdict → target node id (true/pass or false/fail). */
+  branchMap?: { pass?: string; fail?: string };
+  /** Constants readable as `env.{key}` from the formula. */
+  env?: Record<string, string | number | boolean>;
   [key: string]: unknown;
 }
 

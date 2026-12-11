@@ -24,6 +24,7 @@ import {
 } from './artifacts';
 import { AuditService } from './audit';
 import type { Account } from './auth';
+import { BranchConfigError, parseBranchNodeConfig, type BranchMap } from './branch';
 import { PG_POOL } from './db';
 import { nodeDirectory, projectDirectory, projectSharedDirectory } from './paths';
 import { validateToolNodeBinding } from './tool-nodes';
@@ -40,6 +41,13 @@ export interface GraphNode {
   deadline?: string | null;
   /** Node-level instance override of the role card's output declaration. */
   artifactSpecs?: OutputSpec[];
+  /** Branch node: `formula` is the default evaluation mode (ticket #15 adds agent). */
+  mode?: 'formula' | 'agent';
+  formula?: string;
+  /** Branch verdict (`pass`/`fail`) → target node id. */
+  branchMap?: BranchMap;
+  /** Constants readable as `env.{key}` from a branch formula. */
+  env?: Record<string, unknown>;
   [key: string]: unknown;
 }
 
@@ -86,11 +94,34 @@ export function validateGraph(input: unknown): Graph {
     }
   }
 
+  // Normalize branch configs first: dependency checks below consult the
+  // derived targets. The mapping is the source of truth for out-edges (§4.5).
+  for (const node of graph.nodes) {
+    if (node.type !== 'branch') continue;
+    let branchMap: BranchMap;
+    try {
+      branchMap = parseBranchNodeConfig(node).branchMap;
+    } catch (error) {
+      if (error instanceof BranchConfigError) {
+        throw new BadRequestException(`判断节点 ${node.id} 配置非法：${error.message}`);
+      }
+      throw error;
+    }
+    node.branchMap = branchMap;
+    node.branches = [branchMap.pass, branchMap.fail];
+  }
+
   for (const node of graph.nodes) {
     const deps = node.deps ?? [];
     for (const dep of deps) {
       if (!ids.has(dep)) throw new BadRequestException(`节点 ${node.id} 依赖不存在：${dep}`);
       if (dep === node.id) throw new BadRequestException(`节点 ${node.id} 不能依赖自己`);
+      const depNode = graph.nodes.find((item) => item.id === dep)!;
+      if (depNode.type === 'branch' && !(depNode.branches ?? []).includes(node.id)) {
+        throw new BadRequestException(
+          `节点 ${node.id} 依赖判断节点 ${dep}，但没有映射为它的分支目标`,
+        );
+      }
     }
     if (node.type === 'tool') {
       const problems = validateToolNodeBinding(node);
@@ -100,10 +131,7 @@ export function validateGraph(input: unknown): Graph {
     }
 
     if (node.type === 'branch') {
-      if (!node.branches || node.branches.length < 2) {
-        throw new BadRequestException(`判断节点 ${node.id} 至少需要两个分支`);
-      }
-      for (const target of node.branches) {
+      for (const target of node.branches ?? []) {
         const targetNode = graph.nodes.find((item) => item.id === target);
         if (!targetNode) throw new BadRequestException(`分支目标不存在：${target}`);
         if (!(targetNode.deps ?? []).includes(node.id) || (targetNode.deps ?? []).length !== 1) {

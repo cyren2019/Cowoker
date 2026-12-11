@@ -238,6 +238,20 @@ function ProjectsPage() {
   );
 }
 
+/** One place for the branch node fields the canvas creates or restores. */
+function branchDefaults(node?: GraphNode): Pick<
+  GraphNode,
+  'mode' | 'formula' | 'branchMap' | 'branches' | 'env'
+> {
+  return {
+    mode: 'formula',
+    formula: node?.formula ?? '',
+    branchMap: node?.branchMap ?? {},
+    branches: node?.branches ?? [],
+    env: node?.env ?? {},
+  };
+}
+
 function ProjectPage({ account, projectId }: { account: Account; projectId: string }) {
   const [project, setProject] = useState<Project | null>(null);
   const [graph, setGraph] = useState<Graph>({ nodes: [] });
@@ -321,23 +335,23 @@ function ProjectPage({ account, projectId }: { account: Account; projectId: stri
     setMessage('');
   };
 
-  const addNode = (type: 'agent' | 'human'): void => {
+  const addNode = (type: 'agent' | 'human' | 'branch'): void => {
     const id = `n-${Math.random().toString(36).slice(2, 8)}`;
     const index = graph.nodes.length;
-    setGraph({
-      nodes: [
-        ...graph.nodes,
-        {
-          id,
-          type,
-          name: type === 'agent' ? '智能体节点' : '人工节点',
-          deps: [],
-          position: { x: 80 + (index % 4) * 230, y: 80 + Math.floor(index / 4) * 150 },
-          roleCardVersionId: null,
-          assigneeId: null,
-        },
-      ],
-    });
+    const node: GraphNode = {
+      id,
+      type,
+      name:
+        type === 'agent' ? '智能体节点' : type === 'human' ? '人工节点' : '判断节点',
+      deps: [],
+      position: { x: 80 + (index % 4) * 230, y: 80 + Math.floor(index / 4) * 150 },
+      roleCardVersionId: null,
+      assigneeId: null,
+    };
+    if (type === 'branch') {
+      Object.assign(node, branchDefaults());
+    }
+    setGraph({ nodes: [...graph.nodes, node] });
     setSelected(id);
     setMessage('');
   };
@@ -346,7 +360,19 @@ function ProjectPage({ account, projectId }: { account: Account; projectId: stri
     setGraph({
       nodes: graph.nodes
         .filter((node) => node.id !== id)
-        .map((node) => ({ ...node, deps: (node.deps ?? []).filter((dep) => dep !== id) })),
+        .map((node) => {
+          const deps = (node.deps ?? []).filter((dep) => dep !== id);
+          if (node.type !== 'branch') return { ...node, deps };
+          const branchMap = { ...node.branchMap };
+          if (branchMap.pass === id) delete branchMap.pass;
+          if (branchMap.fail === id) delete branchMap.fail;
+          return {
+            ...node,
+            deps,
+            branchMap,
+            branches: (node.branches ?? []).filter((target) => target !== id),
+          };
+        }),
     });
     setSelected(null);
   };
@@ -469,6 +495,7 @@ function ProjectPage({ account, projectId }: { account: Account; projectId: stri
             <>
               <button className="ghost" onClick={() => addNode('agent')}>+ 智能体节点</button>
               <button className="ghost" onClick={() => addNode('human')}>+ 人工节点</button>
+              <button className="ghost" onClick={() => addNode('branch')}>+ 判断节点</button>
               <button className="ghost" onClick={save} disabled={busy}>保存</button>
             </>
           )}
@@ -492,9 +519,13 @@ function ProjectPage({ account, projectId }: { account: Account; projectId: stri
         {isOwner ? (
           <NodeInspector
             node={selectedNode}
+            nodes={graph.nodes}
             cards={cards}
             members={project?.members ?? []}
             onChange={(patch) => selectedNode && updateNode(selectedNode.id, patch)}
+            onNodesChange={(updater) =>
+              setGraph((current) => ({ nodes: updater(current.nodes) }))
+            }
             onDelete={() => selectedNode && removeNode(selectedNode.id)}
           />
         ) : (
@@ -609,17 +640,74 @@ function ProjectPage({ account, projectId }: { account: Account; projectId: stri
   );
 }
 
+function EnvEditor({
+  env,
+  onChange,
+}: {
+  env?: Record<string, string | number | boolean>;
+  onChange: (env: Record<string, string | number | boolean>) => void;
+}) {
+  const [draft, setDraft] = useState(() => JSON.stringify(env ?? {}, null, 2));
+  const [error, setError] = useState('');
+
+  const apply = (): void => {
+    try {
+      const parsed: unknown = JSON.parse(draft);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('env 必须是 JSON 对象');
+      }
+      for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+        if (
+          typeof value !== 'string' &&
+          typeof value !== 'number' &&
+          typeof value !== 'boolean'
+        ) {
+          throw new Error(`env.${key} 必须是字符串、数字或布尔值`);
+        }
+      }
+      onChange(parsed as Record<string, string | number | boolean>);
+      setError('');
+    } catch (caught: any) {
+      setError(caught.message);
+    }
+  };
+
+  return (
+    <div className="form" style={{ maxWidth: 'none' }}>
+      <label>
+        环境常量（JSON 对象）
+        <textarea
+          value={draft}
+          onChange={(event) => setDraft(event.target.value)}
+          spellCheck={false}
+        />
+      </label>
+      <p className="hint">公式里用 env.key 读取；值可以是字符串、数字或布尔值。</p>
+      {error && <div className="error">{error}</div>}
+      <div className="actions">
+        <button type="button" className="ghost" onClick={apply}>
+          应用常量
+        </button>
+      </div>
+    </div>
+  );
+}
+
 function NodeInspector({
   node,
+  nodes,
   cards,
   members,
   onChange,
+  onNodesChange,
   onDelete,
 }: {
   node: GraphNode | null;
+  nodes: GraphNode[];
   cards: RoleCard[];
   members: Member[];
   onChange: (patch: Partial<GraphNode>) => void;
+  onNodesChange: (updater: (nodes: GraphNode[]) => GraphNode[]) => void;
   onDelete: () => void;
 }) {
   if (!node) {
@@ -630,6 +718,29 @@ function NodeInspector({
       </aside>
     );
   }
+
+  const branchMap = node.branchMap ?? {};
+  const branchTargets = nodes.filter((item) => item.id !== node.id);
+  const setBranchTarget = (verdict: 'pass' | 'fail', targetId: string): void => {
+    const nextMap = { ...branchMap, [verdict]: targetId || undefined };
+    const mapped = [nextMap.pass, nextMap.fail].filter(
+      (id): id is string => typeof id === 'string' && Boolean(id),
+    );
+    onNodesChange((current) =>
+      current.map((item) => {
+        if (item.id === node.id) {
+          return { ...item, mode: 'formula', branchMap: nextMap, branches: mapped };
+        }
+        if (mapped.includes(item.id)) return { ...item, deps: [node.id] };
+        if ((item.deps ?? []).includes(node.id)) {
+          // A mapping change also removes the stale edge that made this node a
+          // former branch target.
+          return { ...item, deps: (item.deps ?? []).filter((dep) => dep !== node.id) };
+        }
+        return item;
+      }),
+    );
+  };
 
   return (
     <aside className="card inspector">
@@ -645,26 +756,89 @@ function NodeInspector({
         类型
         <select
           value={node.type}
-          onChange={(event) => onChange({ type: event.target.value as NodeType })}
+          onChange={(event) => {
+            const type = event.target.value as NodeType;
+            onChange(
+              type === 'branch'
+                ? {
+                    type,
+                    ...branchDefaults(node),
+                  }
+                : { type, branches: [], branchMap: undefined, formula: undefined, mode: undefined },
+            );
+          }}
         >
           <option value="agent">智能体</option>
           <option value="human">人工</option>
+          <option value="branch">判断</option>
         </select>
       </label>
-      <label>
-        角色卡
-        <select
-          value={node.roleCardVersionId ?? ''}
-          onChange={(event) => onChange({ roleCardVersionId: event.target.value || null })}
-        >
-          <option value="">未绑定</option>
-          {cards.map((card) => (
-            <option key={card.id} value={card.version.id}>
-              {card.name} v{card.currentVersion}
-            </option>
-          ))}
-        </select>
-      </label>
+      {node.type !== 'branch' && (
+        <label>
+          角色卡
+          <select
+            value={node.roleCardVersionId ?? ''}
+            onChange={(event) => onChange({ roleCardVersionId: event.target.value || null })}
+          >
+            <option value="">未绑定</option>
+            {cards.map((card) => (
+              <option key={card.id} value={card.version.id}>
+                {card.name} v{card.currentVersion}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+      {node.type === 'branch' && (
+        <>
+          <label>
+            公式
+            <textarea
+              value={node.formula ?? ''}
+              onChange={(event) => onChange({ formula: event.target.value, mode: 'formula' })}
+              placeholder='nodes.calc.result.score >= env.minScore'
+              spellCheck={false}
+            />
+          </label>
+          <p className="hint">
+            可用比较（== != &lt; &lt;= &gt; &gt;=）、布尔（&amp;&amp; || !）与算术（+ - * / %）；
+            字符串只能用 == / != 比较。变量：env.key、nodes.id.status/round/assignee、
+            nodes.id.result.path（仅工具节点）。禁止函数调用、赋值与访问器。
+          </p>
+          <label>
+            pass 分支
+            <select
+              value={branchMap.pass ?? ''}
+              onChange={(event) => setBranchTarget('pass', event.target.value)}
+            >
+              <option value="">未选择</option>
+              {branchTargets.map((item) => (
+                <option key={item.id} value={item.id} disabled={branchMap.fail === item.id}>
+                  {item.name ?? item.id}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label>
+            fail 分支
+            <select
+              value={branchMap.fail ?? ''}
+              onChange={(event) => setBranchTarget('fail', event.target.value)}
+            >
+              <option value="">未选择</option>
+              {branchTargets.map((item) => (
+                <option key={item.id} value={item.id} disabled={branchMap.pass === item.id}>
+                  {item.name ?? item.id}
+                </option>
+              ))}
+            </select>
+          </label>
+          <p className="hint">
+            公式求值为 true 走 pass，false 走 fail；未选中的下游及其后代标记 skipped。
+          </p>
+          <EnvEditor key={node.id} env={node.env} onChange={(env) => onChange({ env })} />
+        </>
+      )}
       {node.type === 'human' && (
         <label>
           承担者
