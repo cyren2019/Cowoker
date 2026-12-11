@@ -18,6 +18,7 @@
     "runner:test": "node --test examples/http-runner/test/contract.test.mjs",
     "recovery": "node scripts/recovery-test.mjs",
     "e2e:real": "node scripts/e2e-real.mjs",
+    "e2e:m2": "node scripts/e2e-m2.mjs",
     "member:create": "node scripts/create-member.mjs",
     "build:harness": "docker build -t cowoker/harness-pi:1.9.0 infra/harness",
     "up": "docker compose -f infra/docker-compose.yml up --build",

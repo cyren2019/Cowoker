@@ -16,6 +16,8 @@
 
 端到端冒烟：`npm run smoke`，默认打 `http://127.0.0.1:3001/api`，可用 `API_BASE` 覆盖。
 
+M2 验收：`npm run e2e:m2`（需要 `DATABASE_URL` 与 `ADMIN_PASSWORD`；脚本自带临时 API 与示例 runner，覆盖 §11 第 1–8 步与外部作业跨重启收敛）。证据与已知限制见 [M2 出口检查表](docs/product/m2-acceptance.md)。
+
 ## Gotchas
 
 - **同一时间只允许一个 dev API 进程**。`npm run dev:api` 在 `PORT`（默认 3001）被占用时会报出占用进程并退出；清理后重启用 `npm run dev:api -- --force`。旧进程会静默地继续服务旧代码，症状看起来像代码缺陷（例如新加的路由 404）。
