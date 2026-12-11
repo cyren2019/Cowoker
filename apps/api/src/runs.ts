@@ -1,0 +1,1220 @@
+import {
+  BadRequestException,
+  Body,
+  ConflictException,
+  Controller,
+  ForbiddenException,
+  Get,
+  Inject,
+  Injectable,
+  Module,
+  NotFoundException,
+  OnApplicationBootstrap,
+  OnModuleDestroy,
+  Optional,
+  Param,
+  Post,
+  Req,
+} from '@nestjs/common';
+import { randomUUID } from 'node:crypto';
+import { mkdirSync, readFileSync, statSync } from 'node:fs';
+import path from 'node:path';
+import { Pool, type PoolClient } from 'pg';
+import {
+  AgentNodeExecutor,
+  resolveAgentRuntimeMode,
+  type AgentCancelSelector,
+  type AgentExecution,
+  type AgentRoleCard,
+  type AgentRuntime,
+  type UsageRecord,
+} from './agent-runtime';
+import {
+  describeOutputSpecs,
+  missingRequiredArtifacts,
+  nodeArtifactSpecs,
+  parseOutputSpecs,
+  resolveArtifactSpecs,
+  type OutputSpec,
+} from './artifacts';
+import { AuditService } from './audit';
+import { recordAuditSafely } from './audit-sink';
+import type { Account } from './auth';
+import { stopHarnessContainersForNode } from './container-cleanup';
+import type { ContainerRunner } from './container-runner';
+import {
+  agentConcurrencyLimits,
+  planAgentStarts,
+  type AgentCandidate,
+} from './concurrency';
+import { PG_POOL } from './db';
+import {
+  applyEvent,
+  createRun,
+  EngineError,
+  type RunEvent,
+  type RunState,
+} from './engine';
+import { errorMessage } from './errors';
+import { DATA_DIR, nodeDirectory, projectSharedDirectory } from './paths';
+import {
+  ProjectService,
+  ProjectsModule,
+  validateGraph,
+  type Graph,
+  type GraphNode,
+} from './projects';
+import { AGENT_RUNTIME, CONTAINER_RUNNER, WORKSPACE_CONTAINERS } from './runtime.tokens';
+import { RuntimeModule } from './runtime.module';
+import {
+  NO_SHARED_CHANGES,
+  SharedDirectoryService,
+  SharedModule,
+  type SharedChanges,
+} from './shared';
+import type { WorkspaceContainers, WorkspaceStopReason } from './workspace-runtime';
+
+interface RunRecord {
+  id: string;
+  project_id: string;
+  pipeline_version_id: string;
+  status: string;
+  version: string | number;
+  state: RunState;
+  pipeline: Graph;
+  created_by: string;
+  created_at: string;
+}
+
+/** Order-insensitive JSON equality: a re-serialized graph is still the same graph. */
+function sameGraph(left: Graph, right: Graph): boolean {
+  return canonicalJson(left) === canonicalJson(right);
+}
+
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  if (value && typeof value === 'object') {
+    return `{${Object.keys(value)
+      .sort()
+      .filter((key) => (value as Record<string, unknown>)[key] !== undefined)
+      .map((key) => `${JSON.stringify(key)}:${canonicalJson((value as Record<string, unknown>)[key])}`)
+      .join(',')}}`;
+  }
+  return JSON.stringify(value) ?? 'null';
+}
+
+interface PipelineVersionPlan {
+  /** The row the run binds to, newly inserted or reused. */
+  id: string;
+  version: number;
+  reused: boolean;
+}
+
+/**
+ * §4.1: an unchanged graph reuses the current immutable version; only a changed
+ * graph earns a new one. Reuse matters under concurrency: two runs of the same
+ * graph must not mint two versions. The chosen row and any insert share the
+ * caller's transaction, so a failed run insert cannot leave an orphan version.
+ */
+async function resolvePipelineVersion(
+  client: PoolClient,
+  projectId: string,
+  graph: Graph,
+  accountId: string,
+): Promise<PipelineVersionPlan> {
+  const current = await client.query(
+    `select id, version, graph from pipeline_versions
+      where project_id = $1
+      order by version desc
+      limit 1`,
+    [projectId],
+  );
+  const currentRow = current.rows[0];
+  if (currentRow && sameGraph(currentRow.graph, graph)) {
+    return { id: currentRow.id, version: Number(currentRow.version), reused: true };
+  }
+
+  const versionRows = await client.query(
+    'select coalesce(max(version), 0) + 1 as version from pipeline_versions where project_id = $1',
+    [projectId],
+  );
+  const id = randomUUID();
+  const version = Number(versionRows.rows[0].version);
+  await client.query(
+    `insert into pipeline_versions (id, project_id, version, graph, created_by)
+     values ($1,$2,$3,$4,$5)`,
+    [id, projectId, version, JSON.stringify(graph), accountId],
+  );
+  return { id, version, reused: false };
+}
+
+const CONTROL_EVENTS = new Set([
+  'run.pause',
+  'run.resume',
+  'run.cancel',
+  'node.retry',
+  'decision.addRound',
+]);
+
+@Injectable()
+export class RunService {
+  constructor(
+    @Inject(PG_POOL) private readonly pool: Pool,
+    private readonly projects: ProjectService,
+    private readonly audit: AuditService,
+    @Optional() @Inject(AGENT_RUNTIME) private readonly runtime?: AgentRuntime,
+    @Optional()
+    @Inject(WORKSPACE_CONTAINERS)
+    private readonly workspaces?: WorkspaceContainers,
+    @Optional()
+    private readonly shared?: SharedDirectoryService,
+  ) {}
+
+  async load(runId: string): Promise<RunRecord> {
+    const { rows } = await this.pool.query('select * from runs where id = $1', [runId]);
+    if (!rows[0]) throw new NotFoundException('运行不存在');
+    return rows[0] as RunRecord;
+  }
+
+  private present(run: RunRecord): any {
+    const state = run.state;
+    return {
+      id: run.id,
+      projectId: run.project_id,
+      pipelineVersionId: run.pipeline_version_id,
+      status: state.status,
+      version: Number(run.version),
+      round: state.round,
+      state,
+      pipeline: run.pipeline,
+      createdBy: run.created_by,
+      createdAt: run.created_at,
+    };
+  }
+
+  private async validateRunInput(projectId: string, graph: Graph): Promise<void> {
+    const humanNodes = graph.nodes.filter((node) => node.type === 'human');
+    const unassigned = humanNodes.filter(
+      (node) => typeof node.assigneeId !== 'string' || !node.assigneeId,
+    );
+    if (unassigned.length) {
+      throw new BadRequestException(
+        `人工节点必须先派工：${unassigned.map((node) => node.id).join('、')}`,
+      );
+    }
+
+    const assignees = [
+      ...new Set(humanNodes.map((node) => node.assigneeId as string)),
+    ];
+    if (assignees.length) {
+      const { rows } = await this.pool.query(
+        'select account_id from project_members where project_id = $1 and account_id = any($2::text[])',
+        [projectId, assignees],
+      );
+      const allowed = new Set(rows.map((row) => row.account_id));
+      const invalid = assignees.filter((id) => !allowed.has(id));
+      if (invalid.length) {
+        throw new BadRequestException(`承担者不是项目成员：${invalid.join('、')}`);
+      }
+    }
+
+    const cardVersionIds = [
+      ...new Set(
+        graph.nodes
+          .map((node) => node.roleCardVersionId)
+          .filter((id): id is string => typeof id === 'string' && id.length > 0),
+      ),
+    ];
+    if (cardVersionIds.length) {
+      const { rows } = await this.pool.query(
+        'select id from role_card_versions where id = any($1::text[])',
+        [cardVersionIds],
+      );
+      const existing = new Set(rows.map((row) => row.id));
+      const missing = cardVersionIds.filter((id) => !existing.has(id));
+      if (missing.length) {
+        throw new BadRequestException(`角色卡版本不存在：${missing.join('、')}`);
+      }
+    }
+  }
+
+  async create(account: Account, projectId: string): Promise<any> {
+    const project = await this.projects.access(account, projectId, true);
+    const graph = validateGraph(project.draft_graph);
+    await this.validateRunInput(projectId, graph);
+
+    const runId = randomUUID();
+    const state = createRun({ runId, projectId, pipeline: graph });
+    const client = await this.pool.connect();
+    let pipelineVersion: PipelineVersionPlan | null = null;
+    try {
+      await client.query('begin');
+      const active = await client.query(
+        "select 1 from runs where project_id = $1 and status in ('running','paused','awaiting_decision') limit 1",
+        [projectId],
+      );
+      if (active.rowCount) throw new ConflictException('该项目已有活跃运行');
+
+      // Version and run share this transaction, so a conflict or rollback
+      // leaves neither behind.
+      pipelineVersion = await resolvePipelineVersion(client, projectId, graph, account.id);
+      await client.query(
+        `insert into runs
+          (id, project_id, pipeline_version_id, status, version, state, pipeline, created_by)
+         values ($1,$2,$3,$4,0,$5,$6,$7)`,
+        [
+          runId,
+          projectId,
+          pipelineVersion.id,
+          state.status,
+          JSON.stringify(state),
+          JSON.stringify(graph),
+          account.id,
+        ],
+      );
+      await client.query('commit');
+    } catch (error: any) {
+      try {
+        await client.query('rollback');
+      } catch {}
+      if (error instanceof ConflictException) throw error;
+      if (error?.code === '23505') {
+        throw new ConflictException('该项目已有活跃运行或流水线版本冲突，请重试');
+      }
+      throw error;
+    } finally {
+      client.release();
+    }
+
+    // The transaction assigns the plan before committing; anything else throws.
+    if (!pipelineVersion) throw new Error('pipeline version was not resolved');
+    await this.audit.record(account, 'run.create', runId, {
+      projectId,
+      version: pipelineVersion.version,
+      reused: pipelineVersion.reused,
+    });
+    return this.present(await this.load(runId));
+  }
+
+  async get(account: Account, runId: string): Promise<any> {
+    const run = await this.load(runId);
+    await this.projects.access(account, run.project_id);
+    return this.present(run);
+  }
+
+  async list(account: Account, projectId: string): Promise<any[]> {
+    await this.projects.access(account, projectId);
+    const { rows } = await this.pool.query(
+      'select id, state, created_at, created_by from runs where project_id = $1 order by created_at desc',
+      [projectId],
+    );
+    return rows.map((row) => ({
+      id: row.id,
+      status: row.state.status,
+      round: row.state.round,
+      createdAt: row.created_at,
+      createdBy: row.created_by,
+    }));
+  }
+
+  async events(account: Account, runId: string): Promise<any[]> {
+    const run = await this.load(runId);
+    await this.projects.access(account, run.project_id);
+    const { rows } = await this.pool.query(
+      'select seq, payload, created_at from run_events where run_id = $1 order by seq',
+      [runId],
+    );
+    return rows.map((row) => ({
+      seq: Number(row.seq),
+      createdAt: row.created_at,
+      event: row.payload,
+    }));
+  }
+
+  /** One row per harness session; a failed session still consumed tokens. */
+  async recordUsage(record: UsageRecord): Promise<void> {
+    await this.pool.query(
+      `insert into usage_records
+         (run_id, node_id, round, attempt, session_id, provider, model,
+          tokens_used, context_size, cost_usd, tool_calls, duration_ms, transcript_path)
+       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
+      [
+        record.runId,
+        record.nodeId,
+        record.round,
+        record.attempt,
+        record.sessionId ?? null,
+        record.provider ?? null,
+        record.model ?? null,
+        record.tokensUsed ?? null,
+        record.contextSize ?? null,
+        record.costUsd ?? null,
+        record.toolCalls ?? null,
+        record.durationMs ?? null,
+        record.transcriptPath ? record.transcriptPath.split(path.sep).join('/') : null,
+      ],
+    );
+  }
+
+  async usage(account: Account, runId: string, nodeId?: string): Promise<any> {
+    const run = await this.load(runId);
+    await this.projects.access(account, run.project_id);
+
+    const values: string[] = [runId];
+    let where = 'run_id = $1';
+    if (nodeId) {
+      values.push(nodeId);
+      where += ' and node_id = $2';
+    }
+    const { rows } = await this.pool.query(
+      `select id, run_id, node_id, round, attempt, session_id, provider, model,
+              tokens_used, context_size, cost_usd, tool_calls, duration_ms,
+              transcript_path, created_at
+         from usage_records
+        where ${where}
+        order by id`,
+      values,
+    );
+
+    const records = rows.map((row) => ({
+      id: Number(row.id),
+      runId: row.run_id,
+      nodeId: row.node_id,
+      round: Number(row.round),
+      attempt: Number(row.attempt),
+      sessionId: row.session_id,
+      provider: row.provider,
+      model: row.model,
+      tokensUsed: row.tokens_used === null ? null : Number(row.tokens_used),
+      contextSize: row.context_size === null ? null : Number(row.context_size),
+      costUsd: row.cost_usd === null ? null : Number(row.cost_usd),
+      toolCalls: row.tool_calls === null ? null : Number(row.tool_calls),
+      durationMs: row.duration_ms === null ? null : Number(row.duration_ms),
+      transcriptPath: row.transcript_path,
+      createdAt: row.created_at,
+    }));
+
+    return {
+      runId,
+      nodeId: nodeId ?? null,
+      records,
+      totals: {
+        sessions: records.length,
+        tokensUsed: records.reduce((sum, item) => sum + (item.tokensUsed ?? 0), 0),
+        costUsd: records.reduce((sum, item) => sum + (item.costUsd ?? 0), 0),
+      },
+    };
+  }
+
+  async transcript(account: Account, runId: string, nodeId: string): Promise<any> {
+    const run = await this.load(runId);
+    await this.projects.access(account, run.project_id);
+
+    const { rows } = await this.pool.query(
+      `select transcript_path from usage_records
+        where run_id = $1 and node_id = $2 and transcript_path is not null
+        order by id desc limit 1`,
+      [runId, nodeId],
+    );
+    if (!rows[0]) throw new NotFoundException('该节点还没有会话 transcript');
+
+    const relative = String(rows[0].transcript_path);
+    const root = path.resolve(DATA_DIR);
+    const file = path.resolve(root, relative.split('/').join(path.sep));
+    if (file !== root && !file.startsWith(root + path.sep)) {
+      throw new NotFoundException('transcript 路径非法');
+    }
+
+    let stat;
+    try {
+      stat = statSync(file);
+    } catch {
+      throw new NotFoundException('transcript 文件不存在');
+    }
+    if (!stat.isFile()) throw new NotFoundException('transcript 不是文件');
+    if (stat.size > 4 * 1024 * 1024) throw new BadRequestException('transcript 过大');
+
+    return { path: relative, content: readFileSync(file, 'utf8') };
+  }
+
+  async append(
+    account: Account,
+    runId: string,
+    event: Partial<RunEvent> & { type?: string },
+  ): Promise<{ state: RunState }> {
+    const run = await this.load(runId);
+    await this.projects.access(account, run.project_id, true);
+    if (!event?.type) throw new BadRequestException('event.type required');
+    if (!CONTROL_EVENTS.has(event.type)) {
+      throw new BadRequestException(`该事件不能通过接口提交：${event.type}`);
+    }
+
+    const before = event.nodeId
+      ? run.state.nodes[event.nodeId]?.status
+      : run.state.status;
+    const payload = {
+      ...event,
+      id: typeof event.id === 'string' && event.id ? event.id : randomUUID(),
+    } as RunEvent;
+
+    const state = await this.applyWithRetry(runId, payload);
+    await this.audit.record(account, 'run.event', runId, {
+      type: payload.type,
+      nodeId: payload.nodeId,
+      before,
+      after: payload.nodeId ? state.nodes[payload.nodeId]?.status : state.status,
+    });
+    if (payload.type === 'run.cancel') {
+      await this.cancelRuntime({ runId });
+      await this.stopProjectWorkspaces(run.project_id, 'run-cancelled');
+    }
+    return { state };
+  }
+
+  /** Stops one running agent node without cancelling the whole run. */
+  async cancelNode(
+    account: Account,
+    runId: string,
+    nodeId: string,
+  ): Promise<{ state: RunState }> {
+    const run = await this.load(runId);
+    await this.projects.access(account, run.project_id, true);
+
+    const graphNode = (run.pipeline.nodes as GraphNode[]).find((node) => node.id === nodeId);
+    if (!graphNode || graphNode.type !== 'agent') {
+      throw new BadRequestException('只能取消智能体节点');
+    }
+
+    const before = run.state.nodes[nodeId]?.status;
+    if (before === 'cancelled') return { state: run.state };
+    if (before !== 'running' && before !== 'ready') {
+      throw new BadRequestException('只有待执行或运行中的智能体节点可以取消');
+    }
+
+    const state = await this.applyWithRetry(runId, {
+      id: randomUUID(),
+      type: 'node.cancel',
+      nodeId,
+    });
+    await this.audit.record(account, 'run.node.cancel', runId, {
+      nodeId,
+      before,
+      after: 'cancelled',
+    });
+    await this.cancelRuntime({ runId, nodeId });
+    return { state };
+  }
+
+  private async cancelRuntime(selector: AgentCancelSelector): Promise<void> {
+    if (!this.runtime?.cancel) return;
+    try {
+      await this.runtime.cancel(selector);
+    } catch (error) {
+      await recordAuditSafely(
+        this.audit,
+        'agent.cancel.failed',
+        selector.runId,
+        { nodeId: selector.nodeId ?? null, error: errorMessage(error) },
+        'run cancel',
+      );
+    }
+  }
+
+  /** A failed stop must not undo a successful submit. */
+  private async stopWorkspace(
+    projectId: string,
+    nodeId: string,
+    reason: WorkspaceStopReason,
+  ): Promise<void> {
+    if (!this.workspaces) return;
+    try {
+      await this.workspaces.stop(projectId, nodeId, reason);
+    } catch (error) {
+      await recordAuditSafely(
+        this.audit,
+        'workspace.stopFailed',
+        `${projectId}/${nodeId}`,
+        { reason, error: errorMessage(error) },
+        'workspace',
+      );
+    }
+  }
+
+  private async stopProjectWorkspaces(
+    projectId: string,
+    reason: WorkspaceStopReason,
+  ): Promise<void> {
+    if (!this.workspaces) return;
+    try {
+      await this.workspaces.stopAllForProject(projectId, reason);
+    } catch (error) {
+      await recordAuditSafely(
+        this.audit,
+        'workspace.stopFailed',
+        projectId,
+        { reason, error: errorMessage(error) },
+        'workspace',
+      );
+    }
+  }
+
+  async appendSystem(runId: string, event: Partial<RunEvent> & { type: string }): Promise<RunState> {
+    const before = await this.load(runId);
+    const payload = {
+      ...event,
+      id: typeof event.id === 'string' && event.id ? event.id : randomUUID(),
+    } as RunEvent;
+    const state = await this.applyWithRetry(runId, payload);
+    await this.audit
+      .record(null, 'run.event', runId, {
+        type: payload.type,
+        nodeId: payload.nodeId,
+        source: 'system',
+        before: payload.nodeId
+          ? before.state.nodes[payload.nodeId]?.status
+          : before.state.status,
+        after: payload.nodeId ? state.nodes[payload.nodeId]?.status : state.status,
+      })
+      .catch((error) => console.error('[audit] system event:', error));
+    return state;
+  }
+
+  private async applyWithRetry(runId: string, event: RunEvent): Promise<RunState> {
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      const client = await this.pool.connect();
+      try {
+        const { rows } = await client.query('select state, version from runs where id = $1', [
+          runId,
+        ]);
+        const run = rows[0];
+        if (!run) throw new NotFoundException('运行不存在');
+
+        const current = run.state as RunState;
+        if (current.appliedEvents.includes(event.id)) return current;
+
+        const next = applyEvent(current, event);
+        await client.query('begin');
+
+        const inserted = await client.query(
+          `insert into run_events (run_id, event_id, payload)
+           values ($1,$2,$3)
+           on conflict do nothing
+           returning seq`,
+          [runId, event.id, JSON.stringify(event)],
+        );
+        if (inserted.rowCount === 0) {
+          await client.query('rollback');
+          continue;
+        }
+
+        const updated = await client.query(
+          `update runs
+              set state = $1, status = $2, version = version + 1
+            where id = $3 and version = $4`,
+          [JSON.stringify(next), next.status, runId, Number(run.version)],
+        );
+        if (updated.rowCount === 0) {
+          await client.query('rollback');
+          continue;
+        }
+
+        await client.query('commit');
+        return next;
+      } catch (error) {
+        try { await client.query('rollback'); } catch {}
+        if (error instanceof EngineError) throw new BadRequestException(error.message);
+        throw error;
+      } finally {
+        client.release();
+      }
+    }
+    throw new Error(`too many retries for event ${event.id}`);
+  }
+
+  async humanAction(
+    account: Account,
+    runId: string,
+    nodeId: string,
+    action: 'start' | 'submit',
+    note = '',
+    options: { confirmSharedChanges?: boolean } = {},
+  ): Promise<{ state: RunState }> {
+    const run = await this.load(runId);
+    await this.projects.access(account, run.project_id);
+
+    const graphNode = (run.pipeline.nodes as GraphNode[]).find((node) => node.id === nodeId);
+    if (!graphNode || graphNode.type !== 'human') {
+      throw new BadRequestException('不是人工节点');
+    }
+    if (graphNode.assigneeId !== account.id) {
+      throw new ForbiddenException('只有该节点的承担者可以开始或提交');
+    }
+
+    const before = run.state.nodes[nodeId]?.status;
+    let state = run.state;
+    if (action === 'start') {
+      if (state.nodes[nodeId]?.status === 'running') return { state };
+      if (state.nodes[nodeId]?.status !== 'ready') {
+        throw new BadRequestException('节点当前不可开始');
+      }
+      try {
+        state = await this.applyWithRetry(runId, {
+          id: randomUUID(),
+          type: 'node.start',
+          nodeId,
+        });
+      } catch (error) {
+        const latest = await this.load(runId);
+        if (latest.state.nodes[nodeId]?.status === 'running') return { state: latest.state };
+        throw error;
+      }
+    } else {
+      if (state.nodes[nodeId]?.status === 'done') {
+        await this.stopWorkspace(run.project_id, nodeId, 'submitted');
+        return { state };
+      }
+      const status = state.nodes[nodeId]?.status;
+      if (status !== 'ready' && status !== 'running') {
+        throw new BadRequestException('节点当前不可提交');
+      }
+
+      const artifactSpecs = await this.artifactSpecsFor(graphNode);
+      let missingSpecs: OutputSpec[];
+      try {
+        missingSpecs = missingRequiredArtifacts(
+          nodeDirectory(run.project_id, nodeId),
+          artifactSpecs,
+        );
+      } catch (error) {
+        throw new BadRequestException(`无法检查输出声明：${errorMessage(error)}`);
+      }
+      if (missingSpecs.length) {
+        await this.audit.record(account, 'run.node.submitRejected', runId, {
+          nodeId,
+          reason: 'missing-artifacts',
+          missing: missingSpecs.map((spec) => ({ name: spec.name, glob: spec.glob })),
+        });
+        throw new BadRequestException({
+          message: `缺少必需输出：${describeOutputSpecs(missingSpecs)}`,
+          missing: missingSpecs.map((spec) => ({ name: spec.name, glob: spec.glob })),
+        });
+      }
+      // §4.3: with no required output, the text conclusion is the completion evidence.
+      if (!artifactSpecs.some((spec) => spec.required) && !note.trim()) {
+        await this.audit.record(account, 'run.node.submitRejected', runId, {
+          nodeId,
+          reason: 'missing-note',
+        });
+        throw new BadRequestException('该节点没有必需输出，请填写文字结论后再提交');
+      }
+
+      // ADR-0007: list shared-directory files changed since this member opened
+      // a workspace and let them confirm; concurrent edits are not an error.
+      const sharedChanges = await this.sharedChangesFor(account, run.project_id, nodeId);
+      if (sharedChanges.files.length && options.confirmSharedChanges !== true) {
+        throw new ConflictException({
+          message: '共享目录自你打开后已变化，请确认后继续提交。',
+          files: sharedChanges.files,
+          baselineCapturedAt: sharedChanges.capturedAt,
+        });
+      }
+
+      if (status === 'ready') {
+        state = await this.applyWithRetry(runId, {
+          id: randomUUID(),
+          type: 'node.start',
+          nodeId,
+        });
+      }
+      if (state.nodes[nodeId]?.status !== 'running') {
+        throw new BadRequestException('节点当前不可提交');
+      }
+      try {
+        state = await this.applyWithRetry(runId, {
+          id: randomUUID(),
+          type: 'node.done',
+          nodeId,
+          note,
+        });
+      } catch (error) {
+        const latest = await this.load(runId);
+        if (latest.state.nodes[nodeId]?.status === 'done') {
+          await this.recordSharedConfirmation(account, run.project_id, nodeId, sharedChanges.files);
+          await this.stopWorkspace(run.project_id, nodeId, 'submitted');
+          return { state: latest.state };
+        }
+        throw error;
+      }
+      await this.recordSharedConfirmation(account, run.project_id, nodeId, sharedChanges.files);
+    }
+
+    await this.audit.record(account, `run.node.${action}`, runId, {
+      nodeId,
+      note,
+      before,
+      after: state.nodes[nodeId]?.status,
+    });
+    if (action === 'submit') {
+      await this.stopWorkspace(run.project_id, nodeId, 'submitted');
+    }
+    return { state };
+  }
+
+  /** Node override wins; otherwise the bound role card version's declaration. */
+  private async artifactSpecsFor(graphNode: GraphNode): Promise<OutputSpec[]> {
+    const override = nodeArtifactSpecs(graphNode);
+    if (override !== undefined) return override;
+    const versionId = graphNode.roleCardVersionId;
+    if (typeof versionId !== 'string' || !versionId) return [];
+    const { rows } = await this.pool.query(
+      'select artifact_specs from role_card_versions where id = $1',
+      [versionId],
+    );
+    return parseOutputSpecs(rows[0]?.artifact_specs ?? []);
+  }
+
+  /** A scan failure is advisory: never block the submit on it. */
+  private async sharedChangesFor(
+    account: Account,
+    projectId: string,
+    nodeId: string,
+  ): Promise<SharedChanges> {
+    if (!this.shared) return NO_SHARED_CHANGES;
+    try {
+      return await this.shared.changes(account, projectId);
+    } catch (error) {
+      await recordAuditSafely(
+        this.audit,
+        'shared.scan.skipped',
+        `${projectId}/${nodeId}`,
+        { error: errorMessage(error) },
+        'shared',
+      );
+      return NO_SHARED_CHANGES;
+    }
+  }
+
+  private async recordSharedConfirmation(
+    account: Account,
+    projectId: string,
+    nodeId: string,
+    files: string[],
+  ): Promise<void> {
+    if (!files.length) return;
+    await this.audit.record(account, 'shared.conflict.confirmed', `${projectId}/${nodeId}`, {
+      files,
+    });
+  }
+}
+
+@Controller()
+export class RunsController {
+  constructor(private readonly runs: RunService) {}
+
+  @Get('projects/:projectId/runs')
+  list(
+    @Req() request: { account: Account },
+    @Param('projectId') projectId: string,
+  ): Promise<any[]> {
+    return this.runs.list(request.account, projectId);
+  }
+
+  @Post('projects/:projectId/runs')
+  create(
+    @Req() request: { account: Account },
+    @Param('projectId') projectId: string,
+  ): Promise<any> {
+    return this.runs.create(request.account, projectId);
+  }
+
+  @Get('runs/:id')
+  get(@Req() request: { account: Account }, @Param('id') id: string): Promise<any> {
+    return this.runs.get(request.account, id);
+  }
+
+  @Get('runs/:id/events')
+  events(@Req() request: { account: Account }, @Param('id') id: string): Promise<any[]> {
+    return this.runs.events(request.account, id);
+  }
+
+  @Get('runs/:id/usage')
+  usage(@Req() request: { account: Account }, @Param('id') id: string): Promise<any> {
+    return this.runs.usage(request.account, id);
+  }
+
+  @Get('runs/:id/nodes/:nodeId/usage')
+  nodeUsage(
+    @Req() request: { account: Account },
+    @Param('id') id: string,
+    @Param('nodeId') nodeId: string,
+  ): Promise<any> {
+    return this.runs.usage(request.account, id, nodeId);
+  }
+
+  @Get('runs/:id/nodes/:nodeId/transcript')
+  transcript(
+    @Req() request: { account: Account },
+    @Param('id') id: string,
+    @Param('nodeId') nodeId: string,
+  ): Promise<any> {
+    return this.runs.transcript(request.account, id, nodeId);
+  }
+
+  @Post('runs/:id/events')
+  append(
+    @Req() request: { account: Account },
+    @Param('id') id: string,
+    @Body() body: Partial<RunEvent> & { type?: string },
+  ): Promise<{ state: RunState }> {
+    return this.runs.append(request.account, id, body);
+  }
+
+  @Post('runs/:id/nodes/:nodeId/cancel')
+  cancelNode(
+    @Req() request: { account: Account },
+    @Param('id') id: string,
+    @Param('nodeId') nodeId: string,
+  ): Promise<{ state: RunState }> {
+    return this.runs.cancelNode(request.account, id, nodeId);
+  }
+
+  @Post('runs/:id/nodes/:nodeId/start')
+  start(
+    @Req() request: { account: Account },
+    @Param('id') id: string,
+    @Param('nodeId') nodeId: string,
+  ): Promise<{ state: RunState }> {
+    return this.runs.humanAction(request.account, id, nodeId, 'start');
+  }
+
+  @Post('runs/:id/nodes/:nodeId/submit')
+  submit(
+    @Req() request: { account: Account },
+    @Param('id') id: string,
+    @Param('nodeId') nodeId: string,
+    @Body() body: { note?: string; confirmSharedChanges?: boolean },
+  ): Promise<{ state: RunState }> {
+    return this.runs.humanAction(request.account, id, nodeId, 'submit', body?.note ?? '', {
+      confirmSharedChanges: body?.confirmSharedChanges === true,
+    });
+  }
+}
+
+@Injectable()
+export class RunCoordinator implements OnApplicationBootstrap, OnModuleDestroy {
+  private timer?: NodeJS.Timeout;
+  private readonly inFlight = new Set<string>();
+  private readonly activeByProject = new Map<string, number>();
+  private readonly readyOrder = new Map<string, number>();
+  private readonly limits = agentConcurrencyLimits();
+  private nextOrder = 0;
+  private readonly executor: AgentNodeExecutor;
+
+  constructor(
+    @Inject(PG_POOL) private readonly pool: Pool,
+    private readonly runs: RunService,
+    @Inject(AGENT_RUNTIME) runtime: AgentRuntime,
+    @Inject(CONTAINER_RUNNER) private readonly containerRunner: ContainerRunner,
+    private readonly audit: AuditService,
+  ) {
+    this.executor = new AgentNodeExecutor(
+      runtime,
+      {
+        done: async (runId, nodeId, note) => {
+          await this.runs.appendSystem(runId, { type: 'node.done', nodeId, note });
+        },
+        fail: async (runId, nodeId, error, options) => {
+          await this.runs.appendSystem(runId, {
+            type: 'node.fail',
+            nodeId,
+            error,
+            ...(options?.retryable ? { retryable: true } : {}),
+          });
+        },
+        usage: async (record) => {
+          await this.runs.recordUsage(record);
+        },
+      },
+      audit,
+    );
+  }
+
+  async onApplicationBootstrap(): Promise<void> {
+    await this.recover();
+    this.timer = setInterval(() => {
+      this.tick().catch((error) => console.error('[coordinator] tick:', error));
+    }, 1200);
+  }
+
+  onModuleDestroy(): void {
+    if (this.timer) clearInterval(this.timer);
+  }
+
+  private async recover(): Promise<void> {
+    const mode = resolveAgentRuntimeMode();
+    const { rows } = await this.pool.query(
+      "select id, state from runs where status in ('running','paused')",
+    );
+    for (const row of rows) {
+      const state = row.state as RunState;
+      for (const node of Object.values(state.nodes)) {
+        if (node.status !== 'running' || node.type !== 'agent') continue;
+
+        if (mode === 'container') {
+          // ADR-0008: confirm the old harness container is gone before the
+          // node is retried, otherwise two containers write the same directory.
+          try {
+            const stopped = await stopHarnessContainersForNode({
+              runner: this.containerRunner,
+              audit: this.audit,
+              runId: row.id,
+              nodeId: node.id,
+            });
+            if (stopped.failed.length) {
+              console.error(
+                `[coordinator] 旧容器未删除，暂不重排节点 ${node.id}：` +
+                  stopped.failed.map((item) => item.error).join('；'),
+              );
+              continue;
+            }
+          } catch (error) {
+            const message = errorMessage(error);
+            console.error(`[coordinator] 无法停止旧容器，暂不重排节点 ${node.id}：${message}`);
+            await recordAuditSafely(
+              this.audit,
+              'container.cleanup.skipped',
+              `${row.id}/${node.id}`,
+              { error: message },
+              'coordinator',
+            );
+            continue;
+          }
+        }
+
+        try {
+          await this.runs.appendSystem(row.id, {
+            type: 'node.fail',
+            nodeId: node.id,
+            error: 'orchestrator restarted while the node was running',
+          });
+          await this.runs.appendSystem(row.id, {
+            type: 'node.retry',
+            nodeId: node.id,
+          });
+          console.log(`[coordinator] requeued interrupted agent node ${node.id} of run ${row.id}`);
+        } catch (error) {
+          console.error('[coordinator] recover:', error);
+        }
+      }
+    }
+  }
+
+  private async tick(): Promise<void> {
+    const { rows } = await this.pool.query(
+      "select id from runs where status = 'running' order by created_at, id",
+    );
+    const candidates: AgentCandidate[] = [];
+    const work = new Map<
+      string,
+      { run: RunRecord; nodeId: string; nodeName: string }
+    >();
+
+    for (const row of rows) {
+      const run = await this.runs.load(row.id);
+      for (const node of Object.values(run.state.nodes)) {
+        if (node.status !== 'ready' || node.type !== 'agent') continue;
+        const key = `${run.id}:${node.id}`;
+        if (this.inFlight.has(key) || work.has(key)) continue;
+
+        let order = this.readyOrder.get(key);
+        if (order === undefined) {
+          order = ++this.nextOrder;
+          this.readyOrder.set(key, order);
+        }
+        candidates.push({ key, projectId: run.project_id, order });
+        const graphNode = (run.pipeline.nodes as GraphNode[]).find(
+          (item) => item.id === node.id,
+        );
+        work.set(key, {
+          run,
+          nodeId: node.id,
+          nodeName: graphNode?.name ?? node.id,
+        });
+      }
+    }
+
+    for (const key of this.readyOrder.keys()) {
+      if (!work.has(key)) this.readyOrder.delete(key);
+    }
+
+    for (const key of planAgentStarts(candidates, this.activeByProject, this.limits)) {
+      const item = work.get(key);
+      if (!item || this.inFlight.has(key)) continue;
+
+      this.inFlight.add(key);
+      const projectId = item.run.project_id;
+      this.activeByProject.set(projectId, (this.activeByProject.get(projectId) ?? 0) + 1);
+      this.executionFor(item.run, item.nodeId, item.nodeName)
+        .then((execution) => this.execute(execution))
+        .catch((error) => console.error('[coordinator] execute:', error))
+        .finally(() => {
+          this.inFlight.delete(key);
+          const remaining = (this.activeByProject.get(projectId) ?? 1) - 1;
+          if (remaining > 0) this.activeByProject.set(projectId, remaining);
+          else this.activeByProject.delete(projectId);
+        });
+    }
+  }
+
+  private async executionFor(
+    run: RunRecord,
+    nodeId: string,
+    nodeName: string,
+  ): Promise<AgentExecution> {
+    const node = run.state.nodes[nodeId];
+    const graphNode = (run.pipeline.nodes as GraphNode[]).find((item) => item.id === nodeId);
+    let roleCard: AgentRoleCard | null = null;
+    let roleCardError: string | null = null;
+    try {
+      roleCard = await this.roleCardFor(graphNode);
+    } catch (error) {
+      roleCardError = errorMessage(error);
+      console.error('[coordinator] role card lookup:', error);
+    }
+    const agentProfile = roleCard?.agentProfile ?? null;
+
+    return {
+      runId: run.id,
+      projectId: run.project_id,
+      nodeId,
+      nodeName,
+      round: node.round,
+      attempt: node.attempt + 1,
+      nodeDir: nodeDirectory(run.project_id, nodeId),
+      upstream: this.upstreamDirectories(run, nodeId),
+      projectSharedDir: projectSharedDirectory(run.project_id),
+      roleCard,
+      roleCardError,
+      model:
+        typeof agentProfile?.model === 'string' && agentProfile.model.trim()
+          ? agentProfile.model.trim()
+          : null,
+      prompt:
+        typeof agentProfile?.prompt === 'string' && agentProfile.prompt.trim()
+          ? agentProfile.prompt.trim()
+          : null,
+      outputs: declaredOutputs(graphNode, roleCard),
+      artifactSpecs: resolveArtifactSpecs(nodeArtifactSpecs(graphNode), roleCard?.artifactSpecs),
+    };
+  }
+
+  /** The node's bound role-card version, or null when unbound. */
+  private async roleCardFor(graphNode: GraphNode | undefined): Promise<AgentRoleCard | null> {
+    const versionId = graphNode?.roleCardVersionId;
+    if (typeof versionId !== 'string' || !versionId) return null;
+
+    const { rows } = await this.pool.query(
+      `select v.id as version_id, v.card_id, v.version, v.goal, v.process,
+              v.inputs, v.outputs, v.artifact_specs, v.agent_profile, c.name
+         from role_card_versions v
+         join role_cards c on c.id = v.card_id
+        where v.id = $1`,
+      [versionId],
+    );
+    const row = rows[0];
+    if (!row) return null;
+    return {
+      versionId: row.version_id,
+      cardId: row.card_id,
+      name: row.name,
+      version: Number(row.version),
+      goal: row.goal ?? '',
+      process: row.process ?? '',
+      inputs: row.inputs ?? '',
+      outputs: row.outputs ?? '',
+      artifactSpecs: parseOutputSpecs(row.artifact_specs),
+      agentProfile:
+        row.agent_profile && typeof row.agent_profile === 'object'
+          ? row.agent_profile
+          : null,
+    };
+  }
+
+  /** Ancestor node directories are mounted read-only for the harness. */
+  private upstreamDirectories(
+    run: RunRecord,
+    nodeId: string,
+  ): Array<{ nodeId: string; dir: string }> {
+    const seen = new Set<string>();
+    const stack = [...(run.state.nodes[nodeId]?.deps ?? [])];
+    while (stack.length) {
+      const current = stack.pop()!;
+      if (seen.has(current)) continue;
+      seen.add(current);
+      stack.push(...(run.state.nodes[current]?.deps ?? []));
+    }
+    return [...seen].map((id) => ({
+      nodeId: id,
+      dir: nodeDirectory(run.project_id, id),
+    }));
+  }
+
+  private async execute(execution: AgentExecution): Promise<void> {
+    try {
+      await this.runs.appendSystem(execution.runId, { type: 'node.start', nodeId: execution.nodeId });
+    } catch (error) {
+      // Another worker or a concurrent transition may already own this node.
+      console.error('[coordinator] start:', error);
+      return;
+    }
+
+    try {
+      mkdirSync(execution.nodeDir, { recursive: true });
+      for (const upstream of execution.upstream) mkdirSync(upstream.dir, { recursive: true });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'node directory unavailable';
+      try {
+        await this.runs.appendSystem(execution.runId, {
+          type: 'node.fail',
+          nodeId: execution.nodeId,
+          error: `节点目录不可用：${message}`,
+        });
+      } catch (failure) {
+        console.error('[coordinator] fail:', failure);
+      }
+      return;
+    }
+
+    await this.executor.run(execution);
+  }
+}
+
+@Module({
+  imports: [ProjectsModule, RuntimeModule, SharedModule],
+  controllers: [RunsController],
+  providers: [RunService, RunCoordinator],
+  exports: [RunService],
+})
+export class RunsModule {}
+
+/** Node-level output declaration overrides the role card's natural-language outputs. */
+function declaredOutputs(
+  graphNode: GraphNode | undefined,
+  roleCard: AgentRoleCard | null,
+): string | null {
+  const nodeOutputs = graphNode?.outputs;
+  if (typeof nodeOutputs === 'string' && nodeOutputs.trim()) return nodeOutputs.trim();
+  if (Array.isArray(nodeOutputs)) {
+    const names = nodeOutputs
+      .map((item) =>
+        item && typeof item === 'object' && typeof (item as { name?: unknown }).name === 'string'
+          ? (item as { name: string }).name.trim()
+          : '',
+      )
+      .filter(Boolean);
+    if (names.length) return names.join('、');
+    const joined = nodeOutputs.filter((item): item is string => typeof item === 'string');
+    if (joined.length) return joined.join('、');
+  }
+  return roleCard?.outputs?.trim() || null;
+}

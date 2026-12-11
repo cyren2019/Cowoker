@@ -1,0 +1,100 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: cowoker
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?请在 infra/.env 中设置 POSTGRES_PASSWORD}
+      POSTGRES_DB: cowoker
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - cowoker-pg:/var/lib/postgresql/data
+    networks:
+      - cowoker
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U cowoker -d cowoker"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+  api:
+    build:
+      context: ../apps/api
+      dockerfile: Dockerfile
+    environment:
+      DATABASE_URL: postgres://cowoker:${POSTGRES_PASSWORD:?请在 infra/.env 中设置 POSTGRES_PASSWORD}@postgres:5432/cowoker
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?请在 infra/.env 中设置 ADMIN_PASSWORD}
+      COWOKER_SECRET_KEY: ${COWOKER_SECRET_KEY:?请在 infra/.env 中设置 COWOKER_SECRET_KEY}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      # fake 只能用于非生产环境；镜像默认 production，演示时在 .env 覆盖。
+      NODE_ENV: ${NODE_ENV:-production}
+      AGENT_RUNTIME: ${AGENT_RUNTIME:-container}
+      HARNESS_IMAGE: ${HARNESS_IMAGE:-cowoker/harness-pi:1.9.0}
+      HARNESS_STOP_GRACE_SECONDS: ${HARNESS_STOP_GRACE_SECONDS:-10}
+      HARNESS_PROMPT_TIMEOUT_MS: ${HARNESS_PROMPT_TIMEOUT_MS:-1800000}
+      # 智能体会话并发上限：全局 / 单项目。超限节点保持 ready 排队。
+      AGENT_CONCURRENCY_GLOBAL: ${AGENT_CONCURRENCY_GLOBAL:-4}
+      AGENT_CONCURRENCY_PROJECT: ${AGENT_CONCURRENCY_PROJECT:-2}
+      # container 运行时必须指向数据卷在 Docker 宿主机上的真实路径；fake 模式留空即可。
+      DATA_HOST_DIR: ${DATA_HOST_DIR:-}
+      FAKE_HARNESS_DELAY_MS: ${FAKE_HARNESS_DELAY_MS:-800}
+      # 节点工作区（code-server）：按节点启动，闲置回收，全局上限保护。
+      WORKSPACE_IMAGE: ${WORKSPACE_IMAGE:-codercom/code-server:4.149.1}
+      WORKSPACE_LIMIT: ${WORKSPACE_LIMIT:-8}
+      WORKSPACE_IDLE_TIMEOUT_MS: ${WORKSPACE_IDLE_TIMEOUT_MS:-600000}
+      WORKSPACE_START_TIMEOUT_MS: ${WORKSPACE_START_TIMEOUT_MS:-15000}
+      WORKSPACE_REAP_INTERVAL_MS: ${WORKSPACE_REAP_INTERVAL_MS:-30000}
+      # 工作区容器加入与 web/nginx 相同的网络，nginx 按容器名经 Docker DNS 反代。
+      WORKSPACE_DOCKER_NETWORK: ${WORKSPACE_DOCKER_NETWORK:-cowoker}
+      DATA_DIR: /data
+      PORT: 3001
+    volumes:
+      - cowoker-data:/data
+      # ContainerRunner 通过 Docker socket 管理 harness / 工作区容器。
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks:
+      - cowoker
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:3001:3001"
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "node -e \"fetch('http://127.0.0.1:3001/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\"",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 10s
+    restart: unless-stopped
+
+  web:
+    build:
+      context: ../apps/web
+      dockerfile: Dockerfile
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "8080:80"
+    networks:
+      - cowoker
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1/ >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+    restart: unless-stopped
+
+volumes:
+  cowoker-pg:
+  cowoker-data:
+
+networks:
+  cowoker:
+    # 固定网络名，API 创建的工作区容器按此加入；nginx 因此能按容器名解析。
+    name: cowoker

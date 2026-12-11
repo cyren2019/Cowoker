@@ -1,0 +1,19 @@
+{
+  "name": "cowoker-spike-pi",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node src/client.mjs",
+    "basic": "node src/client.mjs basic",
+    "tool": "node src/client.mjs tool",
+    "cancel": "node src/client.mjs cancel",
+    "usage": "node src/client.mjs usage",
+    "model": "node src/client.mjs model",
+    "isolation": "node src/client.mjs isolation",
+    "versions": "node src/versions.mjs"
+  },
+  "dependencies": {
+    "@agentclientprotocol/sdk": "2.13.2",
+    "@automatalabs/pi-acp": "0.9.4"
+  }
+}

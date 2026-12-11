@@ -1,0 +1,5 @@
+node_modules
+result.json
+transcript.jsonl
+transcript.md
+harness.log

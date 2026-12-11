@@ -1,0 +1,10 @@
+node_modules/
+apps/*/dist/
+data/
+spikes/**/workspace/
+spikes/**/.claude-home/
+spikes/**/.agent/
+.env
+.env.*
+!.env.example
+*.log

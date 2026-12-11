@@ -1,0 +1,12 @@
+{
+  "name": "cowoker-spike-engine",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node src/run-spike.mjs",
+    "pg": "node src/pg-spike.mjs"
+  },
+  "dependencies": {
+    "pg": "8.23.1"
+  }
+}

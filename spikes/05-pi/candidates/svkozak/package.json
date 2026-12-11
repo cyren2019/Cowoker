@@ -1,0 +1,9 @@
+{
+  "name": "cowoker-spike-pi-svkozak",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@earendil-works/pi-coding-agent": "1.9.0",
+    "pi-acp": "0.0.36"
+  }
+}

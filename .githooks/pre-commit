@@ -1,0 +1,4 @@
+#!/bin/sh
+# 提交前跑类型检查与测试。装一次即可：git config core.hooksPath .githooks
+set -e
+npm run check
