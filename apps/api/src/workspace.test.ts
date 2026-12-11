@@ -128,6 +128,11 @@ function setup(
   pool.role = options.role ?? 'member';
   pool.nodeType = options.nodeType ?? 'human';
   pool.run = 'run' in options ? options.run : runRecord();
+  // The run's node state mirrors the snapshot graph; keep the fixture
+  // consistent when a test changes the node type.
+  if (!('run' in options) && options.nodeType && pool.run) {
+    pool.run.state.nodes.h.type = options.nodeType;
+  }
   const project = {
     id: 'p1',
     status: options.projectStatus ?? 'active',
@@ -420,5 +425,51 @@ describe('WorkspaceService.close', () => {
     await expect(service.close(assignee, 'p1', 'h')).resolves.toEqual({ ok: true });
     await expect(service.close(owner, 'p1', 'h')).resolves.toEqual({ ok: true });
     expect(manager.stop).toHaveBeenCalledWith('p1', 'h', 'closed');
+  });
+});
+
+describe('WorkspaceService takeover state', () => {
+  const takeoverGraph: Graph = {
+    nodes: [
+      { id: 'a', type: 'agent', deps: [] },
+      { id: 'h', type: 'agent', deps: ['a'], assigneeId: 'assignee' },
+      { id: 'b', type: 'human', deps: ['h'], assigneeId: 'assignee' },
+    ],
+  };
+
+  function takeoverRun() {
+    const run = runRecord('running', 'running');
+    run.state.nodes.h = { ...run.state.nodes.h, type: 'human', assignee: 'member' };
+    return run;
+  }
+
+  it('uses the effective state node type and assignee over the graph snapshot', async () => {
+    const { service, manager } = setup({
+      run: takeoverRun(),
+      graph: takeoverGraph,
+      nodeType: 'agent',
+    });
+
+    await expect(service.open(member, 'p1', 'h')).resolves.toMatchObject({
+      url: '/workspace/p1/h/',
+    });
+    expect(manager.open).toHaveBeenCalled();
+    await expect(service.write(member, 'p1', 'h', 'notes/plan.md', 'done')).resolves.toEqual({
+      ok: true,
+    });
+    await expect(service.list(member, 'p1', 'h')).resolves.toMatchObject({
+      files: [{ path: 'notes/plan.md' }],
+    });
+  });
+
+  it('rejects the original agent assignee after takeover', async () => {
+    const { service, manager } = setup({
+      run: takeoverRun(),
+      graph: takeoverGraph,
+      nodeType: 'agent',
+    });
+
+    await expect(service.open(assignee, 'p1', 'h')).rejects.toThrow(/承担者/);
+    expect(manager.open).not.toHaveBeenCalled();
   });
 });

@@ -21,6 +21,7 @@ export const WORKSPACE_CONTAINER_PORT = 8080;
 export type WorkspaceStopReason =
   | 'submitted'
   | 'returned'
+  | 'taken-over'
   | 'idle'
   | 'node-not-running'
   | 'run-cancelled'

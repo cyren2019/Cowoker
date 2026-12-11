@@ -136,16 +136,24 @@ export class WorkspaceService {
     // Editing the draft mid-run replaces project_nodes. While a run is active,
     // fall back to that run's snapshot so its nodes keep a resolvable
     // directory (§4.1: mid-run draft edits only affect the next run).
-    const node = (nodeRows[0] as NodeRecord | undefined)
+    const baseNode = (nodeRows[0] as NodeRecord | undefined)
       ?? (activeRun && graphNode
         ? { dir: nodeDirectory(projectId, nodeId), type: graphNode.type }
         : undefined);
-    if (!node) throw new NotFoundException('节点不存在');
+    if (!baseNode) throw new NotFoundException('节点不存在');
 
+    const nodeState = run?.state?.nodes?.[nodeId] ?? null;
+    // §5.7: a takeover replaces the type and assignee for this run only, so the
+    // state node wins over both the draft row and the immutable graph snapshot.
+    const node: NodeRecord = {
+      dir: baseNode.dir,
+      type: nodeState?.type ?? graphNode?.type ?? baseNode.type,
+    };
     const assigneeId =
-      typeof graphNode?.assigneeId === 'string' && graphNode.assigneeId
+      nodeState?.assignee ??
+      (typeof graphNode?.assigneeId === 'string' && graphNode.assigneeId
         ? graphNode.assigneeId
-        : null;
+        : null);
 
     return {
       project,
@@ -155,7 +163,7 @@ export class WorkspaceService {
       assigneeId,
       run,
       graph,
-      nodeState: run?.state?.nodes?.[nodeId] ?? null,
+      nodeState,
     };
   }
 

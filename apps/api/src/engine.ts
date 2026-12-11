@@ -40,6 +40,12 @@ export interface NodeState {
   attempt: number;
   round: number;
   selected: string | null;
+  /**
+   * The in-run assignee of a human node. A takeover sets it without touching
+   * the immutable pipeline snapshot; absent on older stored states and on
+   * nodes that still use the graph's assignment.
+   */
+  assignee?: string;
   error?: string;
   /** A preflight/auth failure the owner can retry without opening a decision. */
   retryable?: boolean;
@@ -85,6 +91,8 @@ export interface RunEvent {
   nodeId?: string;
   selected?: string;
   return?: { to: string; reason?: string };
+  /** Takeover target member (decision.takeover). */
+  assignee?: string;
   error?: string;
   retryable?: boolean;
   [key: string]: unknown;
@@ -435,6 +443,39 @@ function mutate(state: RunState, event: RunEvent): void {
       state.status = 'running';
       state.pendingReturn = null;
       applyReturn(state, pending.from, pending.to, pending.reason);
+      return;
+    }
+    /**
+     * §5.7: the run-scoped takeover turns an agent node into a human node
+     * without editing the immutable pipeline snapshot. The engine only owns
+     * the state transition; stopping the original session belongs to the
+     * caller.
+     */
+    case 'decision.takeover': {
+      ensure(state.status === 'awaiting_decision', `cannot take over while ${state.status}`);
+      const nodeId = event.nodeId;
+      ensure(nodeId, 'nodeId required');
+      ensure(typeof event.assignee === 'string' && event.assignee, 'assignee required');
+      const node = getNode(state, nodeId);
+      ensure(node.type === 'agent', `node ${node.id} is not an agent node`);
+      ensure(
+        node.status !== 'done' && node.status !== 'skipped',
+        `node ${node.id} is already finished`,
+      );
+
+      node.type = 'human';
+      node.assignee = event.assignee;
+      node.status = node.deps.every((dep) =>
+        ['done', 'skipped'].includes(state.nodes[dep].status),
+      )
+        ? 'ready'
+        : 'blocked';
+      delete node.error;
+      delete node.retryable;
+      delete node.jobId;
+
+      state.pendingReturn = null;
+      state.status = 'running';
       return;
     }
     default:

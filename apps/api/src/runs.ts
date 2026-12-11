@@ -65,6 +65,7 @@ import {
   createRun,
   descendantsOf,
   EngineError,
+  type NodeState,
   type RunEvent,
   type RunState,
 } from './engine';
@@ -674,6 +675,187 @@ export class RunService {
     return { state };
   }
 
+  /**
+   * §5.7: the owner (or a system admin) resolves an `awaiting_decision` run by
+   * adding one more round, taking over an agent node for a card-holding member,
+   * or terminating it. Every path audits actor, target node, before/after and
+   * the reason.
+   */
+  async decide(
+    account: Account,
+    runId: string,
+    body: {
+      action?: 'add-round' | 'takeover' | 'terminate';
+      nodeId?: string;
+      assigneeId?: string;
+      reason?: string;
+    },
+  ): Promise<{ state: RunState }> {
+    const run = await this.load(runId);
+    await this.projects.access(account, run.project_id, true);
+
+    const action = body?.action;
+    if (action !== 'add-round' && action !== 'takeover' && action !== 'terminate') {
+      throw new BadRequestException('未知裁决动作');
+    }
+    if (run.state.status !== 'awaiting_decision') {
+      throw new BadRequestException(`运行不在等待裁决状态：${run.state.status}`);
+    }
+    const reason = typeof body?.reason === 'string' ? body.reason.trim() : '';
+
+    if (action === 'add-round') {
+      const pending = run.state.pendingReturn;
+      if (!pending) {
+        throw new BadRequestException('当前裁决没有待退回的轮次，不能加轮');
+      }
+      const nodeId =
+        typeof body?.nodeId === 'string' && body.nodeId.trim()
+          ? body.nodeId.trim()
+          : pending.to;
+      if (nodeId !== pending.to) {
+        throw new BadRequestException(`加轮目标 ${nodeId} 与待退回节点 ${pending.to} 不一致`);
+      }
+      // Reuses #16's decision.addRound path: it archives the deferred round
+      // before applying, so the budget rises exactly once here.
+      const result = await this.append(account, runId, { type: 'decision.addRound' });
+      await this.recordDecision(
+        account,
+        runId,
+        action,
+        nodeId,
+        run,
+        result.state,
+        reason || pending.reason,
+      );
+      return result;
+    }
+
+    if (action === 'terminate') {
+      // `run.cancel` stops every session, job and workspace the run owns and
+      // preserves done/skipped nodes.
+      const result = await this.append(account, runId, { type: 'run.cancel' });
+      await this.recordDecision(account, runId, action, null, run, result.state, reason);
+      return result;
+    }
+
+    return this.takeover(account, run, body, reason);
+  }
+
+  private async takeover(
+    account: Account,
+    run: RunRecord,
+    body: { nodeId?: string; assigneeId?: string; reason?: string },
+    reason: string,
+  ): Promise<{ state: RunState }> {
+    const nodeId = typeof body?.nodeId === 'string' ? body.nodeId.trim() : '';
+    if (!nodeId) throw new BadRequestException('接管必须指定节点');
+    const assigneeId =
+      typeof body?.assigneeId === 'string' ? body.assigneeId.trim() : '';
+    if (!assigneeId) throw new BadRequestException('接管必须指定承担者');
+
+    const stateNode = run.state.nodes[nodeId];
+    if (!stateNode) throw new BadRequestException(`节点不存在：${nodeId}`);
+    if (stateNode.type !== 'agent') {
+      throw new BadRequestException(`只能接管智能体节点：${nodeId}`);
+    }
+    if (stateNode.status === 'done' || stateNode.status === 'skipped') {
+      throw new BadRequestException(`节点已完成，不能接管：${nodeId}`);
+    }
+
+    const graphNode = (run.pipeline.nodes as GraphNode[]).find((node) => node.id === nodeId);
+    const member = await this.pool.query(
+      'select role from project_members where project_id = $1 and account_id = $2',
+      [run.project_id, assigneeId],
+    );
+    if (!member.rows[0]) {
+      throw new BadRequestException(`接管承担者必须是项目成员：${assigneeId}`);
+    }
+    const versionId = graphNode?.roleCardVersionId;
+    if (typeof versionId === 'string' && versionId) {
+      const grant = await this.pool.query(
+        `select 1 from role_grants g
+           join role_card_versions v on v.card_id = g.card_id
+          where g.project_id = $1 and g.account_id = $2 and v.id = $3`,
+        [run.project_id, assigneeId, versionId],
+      );
+      if (!grant.rows[0]) {
+        throw new BadRequestException(
+          `接管承担者需持有该节点的角色卡：${assigneeId} 缺少 ${versionId}`,
+        );
+      }
+    }
+
+    // Stop the original agent session (and any tool job or workspace) before
+    // the node becomes human, so nothing keeps writing the directory.
+    await this.cancelRuntime({ runId: run.id, nodeId });
+    const jobIds = (await this.toolJobs?.cancel(run.id, nodeId)) ?? [];
+    if (jobIds.length) {
+      await recordAuditSafely(
+        this.audit,
+        'tool.job.cancelled',
+        run.id,
+        { nodeId, jobIds },
+        'takeover',
+      );
+    }
+    await this.stopWorkspace(run.project_id, nodeId, 'taken-over');
+    await this.audit.record(account, 'run.takeover.stopped', run.id, {
+      nodeId,
+      status: stateNode.status,
+      type: stateNode.type,
+    });
+
+    let state: RunState;
+    try {
+      state = await applyWithRetry(this.pool, run.id, {
+        id: randomUUID(),
+        type: 'decision.takeover',
+        nodeId,
+        assignee: assigneeId,
+      });
+    } catch (error) {
+      if (error instanceof BadRequestException) {
+        throw new BadRequestException('接管失败：运行状态已变化，请刷新后重试');
+      }
+      throw error;
+    }
+
+    await this.recordDecision(account, run.id, 'takeover', nodeId, run, state, reason, assigneeId);
+    return { state };
+  }
+
+  private decisionNodeSnapshot(node: NodeState): { type: string; status: string } {
+    return { type: node.type, status: node.status };
+  }
+
+  private async recordDecision(
+    account: Account,
+    runId: string,
+    action: 'add-round' | 'takeover' | 'terminate',
+    nodeId: string | null,
+    before: RunRecord,
+    after: RunState,
+    reason: string,
+    assigneeId?: string,
+  ): Promise<void> {
+    const nodeBefore = nodeId ? before.state.nodes[nodeId] : undefined;
+    const nodeAfter = nodeId ? after.nodes[nodeId] : undefined;
+    await this.audit.record(account, 'run.decision', runId, {
+      action,
+      nodeId,
+      ...(assigneeId ? { assigneeId } : {}),
+      reason,
+      before: {
+        run: before.state.status,
+        node: nodeBefore ? this.decisionNodeSnapshot(nodeBefore) : null,
+      },
+      after: {
+        run: after.status,
+        node: nodeAfter ? this.decisionNodeSnapshot(nodeAfter) : null,
+      },
+    });
+  }
+
   /** Stops one running agent node without cancelling the whole run. */
   async cancelNode(
     account: Account,
@@ -819,10 +1001,16 @@ export class RunService {
     await this.projects.access(account, run.project_id);
 
     const graphNode = (run.pipeline.nodes as GraphNode[]).find((node) => node.id === nodeId);
-    if (!graphNode || graphNode.type !== 'human') {
+    if (!graphNode) throw new BadRequestException('不是人工节点');
+    // §5.7: a takeover changes only the run's node state; the effective type
+    // and assignee come from that state and fall back to the graph snapshot.
+    const nodeState = run.state.nodes[nodeId];
+    const nodeType = nodeState?.type ?? graphNode.type;
+    const assigneeId = nodeState?.assignee ?? graphNode.assigneeId;
+    if (nodeType !== 'human') {
       throw new BadRequestException('不是人工节点');
     }
-    if (graphNode.assigneeId !== account.id) {
+    if (assigneeId !== account.id) {
       throw new ForbiddenException('只有该节点的承担者可以开始或提交');
     }
 
@@ -1290,6 +1478,21 @@ export class RunsController {
     @Body() body: Partial<RunEvent> & { type?: string },
   ): Promise<{ state: RunState }> {
     return this.runs.append(request.account, id, body);
+  }
+
+  @Post('runs/:id/decisions')
+  decide(
+    @Req() request: { account: Account },
+    @Param('id') id: string,
+    @Body()
+    body: {
+      action?: 'add-round' | 'takeover' | 'terminate';
+      nodeId?: string;
+      assigneeId?: string;
+      reason?: string;
+    },
+  ): Promise<{ state: RunState }> {
+    return this.runs.decide(request.account, id, body);
   }
 
   @Post('runs/:id/nodes/:nodeId/cancel')
