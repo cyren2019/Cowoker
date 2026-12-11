@@ -152,4 +152,48 @@ describe('buildSessionBrief', () => {
     expect(prompt).toContain('上游产物：无');
     expect(prompt).toContain('完成本节点任务');
   });
+
+  it('carries the agent decision contract and schema into the brief and prompt', () => {
+    const resultSchema = {
+      type: 'object',
+      required: ['pass', 'reason'],
+      properties: { pass: { type: 'boolean' }, reason: { type: 'string' } },
+    };
+    const brief = buildSessionBrief({
+      runId: 'run-1',
+      projectId: 'project-1',
+      nodeId: 'gate',
+      nodeName: '评审判断',
+      round: 1,
+      attempt: 1,
+      model: 'deepseek/deepseek-flash',
+      provider: 'deepseek',
+      task: '判断上游交付物是否达标。',
+      roleCard: null,
+      outputs: null,
+      artifactSpecs: [],
+      upstream: [],
+      decision: {
+        resultFile: '/work/decision-result.json',
+        resultSchema,
+        passBranch: 'left',
+        failBranch: 'right',
+      },
+    });
+
+    expect(brief.decision).toEqual({
+      resultFile: '/work/decision-result.json',
+      resultSchema,
+      passBranch: 'left',
+      failBranch: 'right',
+    });
+    const prompt = renderSessionBriefPrompt(brief);
+    expect(prompt).toContain('判断输出');
+    expect(prompt).toContain('/work/decision-result.json');
+    expect(prompt).toContain('pass 分支：left');
+    expect(prompt).toContain('fail 分支：right');
+    expect(prompt).toContain('"pass"');
+    expect(prompt).toContain('不会走默认分支');
+    expect(prompt).toContain('判断上游交付物是否达标。');
+  });
 });

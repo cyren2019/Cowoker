@@ -158,6 +158,7 @@ function describeSchemaError(error: ErrorObject, value: unknown): string {
 }
 
 const schemaValidator = new Ajv({ allErrors: true, strict: false });
+const schemaDefinitionValidator = new Ajv({ strict: false, addUsedSchema: false });
 const compiledSchemas = new WeakMap<object, ReturnType<typeof schemaValidator.compile>>();
 
 /**
@@ -190,6 +191,24 @@ export function validateOperationInput(
   input: unknown,
 ): string[] {
   return validateJsonSchema(input, operation.inputSchema);
+}
+
+/**
+ * Compile-check a JSON Schema definition without validating an instance.
+ * Returns readable problems for malformed schemas; an empty list is valid.
+ */
+export function validateJsonSchemaDefinition(schema: unknown): string[] {
+  if (schema === undefined || schema === null) return ['schema 不能为空'];
+  if (!isSchema(schema)) return ['schema 必须是对象或布尔值'];
+  if (typeof schema === 'boolean') return [];
+  try {
+    // A separate instance keeps saved schemas from registering an $id that
+    // would collide with a later save or with plugin instance validation.
+    schemaDefinitionValidator.compile(schema);
+    return [];
+  } catch (error) {
+    return [`schema 非法：${error instanceof Error ? error.message : String(error)}`];
+  }
 }
 
 

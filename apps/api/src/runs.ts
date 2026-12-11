@@ -40,7 +40,12 @@ import {
 import { AuditService } from './audit';
 import { recordAuditSafely } from './audit-sink';
 import type { Account } from './auth';
-import { evaluateBranchNode, writeDecisionArtifact } from './branch';
+import {
+  DECISION_RESULT_FILE,
+  evaluateBranchNode,
+  parseBranchNodeConfig,
+  writeDecisionArtifact,
+} from './branch';
 import { stopHarnessContainersForNode } from './container-cleanup';
 import type { ContainerRunner } from './container-runner';
 import {
@@ -126,6 +131,15 @@ function canonicalJson(value: unknown): string {
   return JSON.stringify(value) ?? 'null';
 }
 
+/** A branch node's evaluation mode; a malformed config fails as formula. */
+function branchMode(graphNode: GraphNode | undefined): 'formula' | 'agent' {
+  try {
+    return parseBranchNodeConfig(graphNode).mode;
+  } catch {
+    return 'formula';
+  }
+}
+
 interface PipelineVersionPlan {
   /** The row the run binds to, newly inserted or reused. */
   id: string;
@@ -179,8 +193,8 @@ const CONTROL_EVENTS = new Set([
   'decision.addRound',
 ]);
 
-/** Cancellable by the owner: a tool node's ready/running/waiting external job. */
-const CANCELLABLE_NODE_TYPES = new Set(['agent', 'tool']);
+/** Cancellable by the owner: a tool node's job or an agent/branch session. */
+const CANCELLABLE_NODE_TYPES = new Set(['agent', 'tool', 'branch']);
 
 /**
  * Optimistic-concurrency event application: idempotent by event id, retried on
@@ -628,7 +642,10 @@ export class RunService {
 
     const graphNode = (run.pipeline.nodes as GraphNode[]).find((node) => node.id === nodeId);
     if (!graphNode || !CANCELLABLE_NODE_TYPES.has(graphNode.type)) {
-      throw new BadRequestException('只能取消智能体或工具节点');
+      throw new BadRequestException('只能取消智能体、工具或判断节点');
+    }
+    if (graphNode.type === 'branch' && branchMode(graphNode) !== 'agent') {
+      throw new BadRequestException('公式判断节点是同步求值，不支持单独取消');
     }
 
     const before = run.state.nodes[nodeId]?.status;
@@ -641,7 +658,9 @@ export class RunService {
       throw new BadRequestException(
         graphNode.type === 'tool'
           ? '只有待执行、运行中或等待外部作业的工具节点可以取消'
-          : '只有待执行或运行中的智能体节点可以取消',
+          : graphNode.type === 'branch'
+            ? '只有待执行或运行中的判断节点可以取消'
+            : '只有待执行或运行中的智能体节点可以取消',
       );
     }
 
@@ -1037,8 +1056,14 @@ export class RunCoordinator implements OnApplicationBootstrap, OnModuleDestroy {
     this.executor = new AgentNodeExecutor(
       runtime,
       {
-        done: async (runId, nodeId, note) => {
-          await this.runs.appendSystem(runId, { type: 'node.done', nodeId, note });
+        done: async (runId, nodeId, note, detail) => {
+          await this.runs.appendSystem(runId, {
+            type: 'node.done',
+            nodeId,
+            note,
+            ...(detail?.selected === undefined ? {} : { selected: detail.selected }),
+            ...(detail?.pass === undefined ? {} : { pass: detail.pass }),
+          });
         },
         fail: async (runId, nodeId, error, options) => {
           await this.runs.appendSystem(runId, {
@@ -1071,12 +1096,16 @@ export class RunCoordinator implements OnApplicationBootstrap, OnModuleDestroy {
   private async recover(): Promise<void> {
     const mode = resolveAgentRuntimeMode();
     const { rows } = await this.pool.query(
-      "select id, state from runs where status in ('running','paused')",
+      "select id, state, pipeline from runs where status in ('running','paused')",
     );
     for (const row of rows) {
       const state = row.state as RunState;
       for (const node of Object.values(state.nodes)) {
-        if (node.status !== 'running' || node.type !== 'agent') continue;
+        const graphNode = (row.pipeline.nodes as GraphNode[]).find(
+          (item) => item.id === node.id,
+        );
+        const agentBranch = node.type === 'branch' && branchMode(graphNode) === 'agent';
+        if (node.status !== 'running' || (node.type !== 'agent' && !agentBranch)) continue;
 
         if (mode === 'container') {
           // ADR-0008: confirm the old harness container is gone before the
@@ -1152,10 +1181,15 @@ export class RunCoordinator implements OnApplicationBootstrap, OnModuleDestroy {
         }
       }
 
-      // A branch evaluation is fast and side-effect-free apart from its
+      // A formula branch evaluation is fast and side-effect-free apart from its
       // decision artifact; requeue it so a restart cannot strand `running`.
+      // Agent-mode branches are harness sessions handled in the loop above.
       for (const node of Object.values(state.nodes)) {
         if (node.type !== 'branch' || node.status !== 'running') continue;
+        const graphNode = (row.pipeline.nodes as GraphNode[]).find(
+          (item) => item.id === node.id,
+        );
+        if (branchMode(graphNode) === 'agent') continue;
         try {
           await this.runs.appendSystem(row.id, {
             type: 'node.fail',
@@ -1187,7 +1221,12 @@ export class RunCoordinator implements OnApplicationBootstrap, OnModuleDestroy {
     const waitingKeys = new Set<string>();
     const work = new Map<
       string,
-      { run: RunRecord; nodeId: string; nodeName: string }
+      {
+        run: RunRecord;
+        nodeId: string;
+        nodeName: string;
+        kind: 'agent' | 'tool' | 'decision';
+      }
     >();
 
     for (const row of rows) {
@@ -1198,11 +1237,33 @@ export class RunCoordinator implements OnApplicationBootstrap, OnModuleDestroy {
           waitingKeys.add(`${run.id}:${node.id}`);
         }
         if (node.status !== 'ready') continue;
+        const graphNode = (run.pipeline.nodes as GraphNode[]).find(
+          (item) => item.id === node.id,
+        );
         if (node.type === 'branch') {
-          // Branch evaluation is synchronous and cheap; it does not queue on
-          // the agent or external-job limits.
+          // Formula evaluation is synchronous and cheap; it does not queue on
+          // the agent or external-job limits. Agent evaluation is a harness
+          // session and queues like an agent node (ticket #15). A malformed
+          // stored graph still reaches evaluateBranch, which fails the node.
+          const mode = branchMode(graphNode);
           const key = `${run.id}:${node.id}`;
-          if (!this.branchInFlight.has(key)) branchWork.push({ run, nodeId: node.id });
+          if (mode === 'agent') {
+            if (work.has(key) || this.inFlight.has(key)) continue;
+            let order = this.readyOrder.get(key);
+            if (order === undefined) {
+              order = ++this.nextOrder;
+              this.readyOrder.set(key, order);
+            }
+            candidates.push({ key, projectId: run.project_id, order });
+            work.set(key, {
+              run,
+              nodeId: node.id,
+              nodeName: graphNode?.name ?? node.id,
+              kind: 'decision',
+            });
+          } else if (!this.branchInFlight.has(key)) {
+            branchWork.push({ run, nodeId: node.id });
+          }
           continue;
         }
         if (node.type !== 'agent' && node.type !== 'tool') continue;
@@ -1222,13 +1283,11 @@ export class RunCoordinator implements OnApplicationBootstrap, OnModuleDestroy {
         } else {
           candidates.push({ key, projectId: run.project_id, order });
         }
-        const graphNode = (run.pipeline.nodes as GraphNode[]).find(
-          (item) => item.id === node.id,
-        );
         work.set(key, {
           run,
           nodeId: node.id,
           nodeName: graphNode?.name ?? node.id,
+          kind: isTool ? 'tool' : 'agent',
         });
       }
     }
@@ -1244,7 +1303,12 @@ export class RunCoordinator implements OnApplicationBootstrap, OnModuleDestroy {
       this.inFlight.add(key);
       const projectId = item.run.project_id;
       this.activeByProject.set(projectId, (this.activeByProject.get(projectId) ?? 0) + 1);
-      this.executionFor(item.run, item.nodeId, item.nodeName)
+      Promise.resolve()
+        .then(() =>
+          item.kind === 'decision'
+            ? this.decisionExecutionFor(item.run, item.nodeId, item.nodeName)
+            : this.executionFor(item.run, item.nodeId, item.nodeName),
+        )
         .then((execution) => this.execute(execution))
         .catch((error) => console.error('[coordinator] execute:', error))
         .finally(() => {
@@ -1327,12 +1391,42 @@ export class RunCoordinator implements OnApplicationBootstrap, OnModuleDestroy {
     }
   }
 
+  /** Fields every harness session shares, agent node or judging branch. */
+  private executionBase(
+    run: RunRecord,
+    nodeId: string,
+    nodeName: string,
+  ): Pick<
+    AgentExecution,
+    | 'runId'
+    | 'projectId'
+    | 'nodeId'
+    | 'nodeName'
+    | 'round'
+    | 'attempt'
+    | 'nodeDir'
+    | 'upstream'
+    | 'projectSharedDir'
+  > {
+    const node = run.state.nodes[nodeId];
+    return {
+      runId: run.id,
+      projectId: run.project_id,
+      nodeId,
+      nodeName,
+      round: node.round,
+      attempt: node.attempt + 1,
+      nodeDir: nodeDirectory(run.project_id, nodeId),
+      upstream: this.upstreamDirectories(run, nodeId),
+      projectSharedDir: projectSharedDirectory(run.project_id),
+    };
+  }
+
   private async executionFor(
     run: RunRecord,
     nodeId: string,
     nodeName: string,
   ): Promise<AgentExecution> {
-    const node = run.state.nodes[nodeId];
     const graphNode = (run.pipeline.nodes as GraphNode[]).find((item) => item.id === nodeId);
     let roleCard: AgentRoleCard | null = null;
     let roleCardError: string | null = null;
@@ -1345,15 +1439,7 @@ export class RunCoordinator implements OnApplicationBootstrap, OnModuleDestroy {
     const agentProfile = roleCard?.agentProfile ?? null;
 
     return {
-      runId: run.id,
-      projectId: run.project_id,
-      nodeId,
-      nodeName,
-      round: node.round,
-      attempt: node.attempt + 1,
-      nodeDir: nodeDirectory(run.project_id, nodeId),
-      upstream: this.upstreamDirectories(run, nodeId),
-      projectSharedDir: projectSharedDirectory(run.project_id),
+      ...this.executionBase(run, nodeId, nodeName),
       roleCard,
       roleCardError,
       model:
@@ -1366,6 +1452,39 @@ export class RunCoordinator implements OnApplicationBootstrap, OnModuleDestroy {
           : null,
       outputs: declaredOutputs(graphNode, roleCard),
       artifactSpecs: resolveArtifactSpecs(nodeArtifactSpecs(graphNode), roleCard?.artifactSpecs),
+    };
+  }
+
+  /**
+   * Agent-mode branch execution (ticket #15): same runtime, mounts, project
+   * credential and usage path as an agent node, with the decision contract in
+   * the brief and the node timeout enforced by the executor.
+   */
+  private decisionExecutionFor(
+    run: RunRecord,
+    nodeId: string,
+    nodeName: string,
+  ): AgentExecution {
+    const graphNode = (run.pipeline.nodes as GraphNode[]).find((item) => item.id === nodeId);
+    const config = parseBranchNodeConfig(graphNode);
+    if (config.mode !== 'agent') {
+      throw new Error(`判断节点 ${nodeId} 不是 agent 模式`);
+    }
+
+    return {
+      ...this.executionBase(run, nodeId, nodeName),
+      roleCard: null,
+      roleCardError: null,
+      model: config.model,
+      prompt: config.prompt,
+      outputs: null,
+      artifactSpecs: [],
+      timeoutMs: config.timeoutSeconds * 1000,
+      decision: {
+        resultFile: DECISION_RESULT_FILE,
+        resultSchema: config.resultSchema,
+        branchMap: config.branchMap,
+      },
     };
   }
 

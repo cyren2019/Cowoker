@@ -144,11 +144,11 @@ describe('RunService.cancelNode', () => {
     expect(getState().nodes.A.status).toBe('cancelled');
   });
 
-  it('rejects nodes that are not agent or tool nodes', async () => {
+  it('rejects nodes that are not agent, tool or branch nodes', async () => {
     const { service } = serviceWithRun();
 
     await expect(service.cancelNode(account, 'run-1', 'missing')).rejects.toThrow(
-      /只能取消智能体或工具节点/,
+      /只能取消智能体、工具或判断节点/,
     );
   });
 

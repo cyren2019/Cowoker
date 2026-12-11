@@ -7,7 +7,10 @@ import {
   BranchConfigError,
   BranchError,
   DECISION_FILE,
+  DEFAULT_DECISION_TIMEOUT_SECONDS,
+  DecisionResultError,
   evaluateBranchNode,
+  evaluateDecisionResult,
   parseBranchNodeConfig,
   writeDecisionArtifact,
   type BranchDecision,
@@ -63,6 +66,7 @@ describe('branch node config', () => {
   it('accepts a formula, both mapped targets and scalar env constants', () => {
     const config = parseBranchNodeConfig(branchNode());
     expect(config).toEqual({
+      mode: 'formula',
       formula: 'nodes.calc.result.score >= env.minScore',
       branchMap: { pass: 'left', fail: 'right' },
       env: { minScore: 60 },
@@ -87,10 +91,134 @@ describe('branch node config', () => {
     [{ branchMap: { pass: 'left', fail: 'right', maybe: 'x' } }, /只支持/],
     [{ env: { min: { nested: true } } }, /env/],
     [{ env: { 'min-score': 60 } }, /env/],
-    [{ mode: 'agent' }, /agent/],
+    [{ mode: 'agent' }, /prompt/],
   ])('rejects invalid config: %j', (patch, hint) => {
     expect(() => parseBranchNodeConfig(branchNode(patch))).toThrow(BranchConfigError);
     expect(() => parseBranchNodeConfig(branchNode(patch))).toThrow(hint);
+  });
+});
+
+const agentBranchNode = (extra: Record<string, unknown> = {}): GraphNode => ({
+  id: 'gate',
+  type: 'branch',
+  deps: ['calc'],
+  mode: 'agent',
+  prompt: '评估上游结果是否达标。',
+  model: 'deepseek/deepseek-flash',
+  resultSchema: {
+    type: 'object',
+    required: ['pass', 'reason'],
+    properties: {
+      pass: { type: 'boolean' },
+      reason: { type: 'string', minLength: 1 },
+      score: { type: 'number' },
+    },
+  },
+  timeoutSeconds: 60,
+  branchMap: { pass: 'left', fail: 'right' },
+  branches: ['left', 'right'],
+  ...extra,
+});
+
+describe('agent-mode branch node config', () => {
+  it('accepts prompt, model, result schema and timeout with the branch map', () => {
+    const config = parseBranchNodeConfig(agentBranchNode());
+
+    expect(config).toMatchObject({
+      mode: 'agent',
+      prompt: '评估上游结果是否达标。',
+      model: 'deepseek/deepseek-flash',
+      timeoutSeconds: 60,
+      branchMap: { pass: 'left', fail: 'right' },
+    });
+  });
+
+  it('defaults the timeout when none is configured', () => {
+    const config = parseBranchNodeConfig(agentBranchNode({ timeoutSeconds: undefined }));
+
+    expect(config.mode).toBe('agent');
+    expect(config).toMatchObject({ timeoutSeconds: DEFAULT_DECISION_TIMEOUT_SECONDS });
+  });
+
+  it('accepts separate schema objects that reuse the same $id', () => {
+    const schema = { $id: 'https://example.test/decision', type: 'object' };
+
+    expect(() =>
+      parseBranchNodeConfig(agentBranchNode({ resultSchema: { ...schema } })),
+    ).not.toThrow();
+    expect(() =>
+      parseBranchNodeConfig(agentBranchNode({ resultSchema: { ...schema } })),
+    ).not.toThrow();
+  });
+
+  it.each([
+    [{ prompt: undefined }, /prompt/],
+    [{ prompt: '   ' }, /prompt/],
+    [{ model: undefined }, /模型/],
+    [{ model: 'deepseek-flash' }, /provider\/model/],
+    [{ resultSchema: undefined }, /schema/],
+    [{ resultSchema: 'object' }, /schema/],
+    [{ resultSchema: { type: 'nonsense' } }, /schema/],
+    [{ timeoutSeconds: 0 }, /timeout/],
+    [{ timeoutSeconds: -5 }, /timeout/],
+    [{ timeoutSeconds: '60' }, /timeout/],
+  ])('rejects an invalid agent config: %j', (patch, hint) => {
+    expect(() => parseBranchNodeConfig(agentBranchNode(patch))).toThrow(BranchConfigError);
+    expect(() => parseBranchNodeConfig(agentBranchNode(patch))).toThrow(hint);
+  });
+
+  it('reads a pass verdict from a schema-valid judgment and maps it to the pass branch', () => {
+    const config = parseBranchNodeConfig(agentBranchNode());
+
+    const decision = evaluateDecisionResult(
+      { pass: true, reason: '得分 82，达到阈值。', branch: 'left' },
+      config,
+    );
+
+    expect(decision).toMatchObject({
+      mode: 'agent',
+      pass: true,
+      reason: '得分 82，达到阈值。',
+      selected: 'left',
+    });
+    expect(decision.result).toEqual({
+      pass: true,
+      reason: '得分 82，达到阈值。',
+      branch: 'left',
+    });
+  });
+
+  it('maps a fail verdict to the fail branch', () => {
+    const config = parseBranchNodeConfig(agentBranchNode());
+
+    const decision = evaluateDecisionResult(
+      { pass: false, reason: '得分 41，低于阈值。', branch: 'right' },
+      config,
+    );
+
+    expect(decision).toMatchObject({ pass: false, selected: 'right' });
+  });
+
+  it.each([
+    [{ pass: true }, /reason/],
+    [{ reason: '只有理由' }, /pass/],
+    [{ pass: 'true', reason: '类型错误' }, /pass/],
+    [{ pass: true, reason: '   ' }, /reason/],
+    [{ pass: true, reason: 'ok' }, /branch/],
+    [{ pass: true, reason: 'ok', score: '82' }, /schema/],
+    [{ pass: true, reason: 'ok', branch: 'right' }, /branch/],
+  ])('rejects an invalid judgment: %j', (judgment, hint) => {
+    const config = parseBranchNodeConfig(agentBranchNode());
+
+    expect(() => evaluateDecisionResult(judgment, config)).toThrow(DecisionResultError);
+    expect(() => evaluateDecisionResult(judgment, config)).toThrow(hint);
+  });
+
+  it('does not silently take a default branch when the result is not an object', () => {
+    const config = parseBranchNodeConfig(agentBranchNode());
+
+    expect(() => evaluateDecisionResult(['pass'], config)).toThrow(DecisionResultError);
+    expect(() => evaluateDecisionResult(['pass'], config)).toThrow(/对象/);
   });
 });
 
@@ -167,6 +295,14 @@ describe('branch evaluation', () => {
     expect(() => evaluateBranchNode({ node, graph, state })).toThrow(/布尔值/);
   });
 
+  it('refuses to evaluate an agent-mode branch synchronously', () => {
+    const state = stateWithResult(82);
+    const node = agentBranchNode();
+
+    expect(() => evaluateBranchNode({ node, graph, state })).toThrow(BranchError);
+    expect(() => evaluateBranchNode({ node, graph, state })).toThrow(/agent/);
+  });
+
   it('fails on a type mismatch instead of choosing a default branch', () => {
     const state = stateWithResult('82');
     const node = branchNode({ formula: 'nodes.calc.result.score >= 60' });
@@ -178,6 +314,7 @@ describe('branch evaluation', () => {
     const root = mkdtempSync(path.join(os.tmpdir(), 'cowoker-decision-'));
     roots.push(root);
     const decision: BranchDecision = {
+      mode: 'formula',
       pass: false,
       reason: '公式求值为 fail，选择分支 right',
       selected: 'right',
@@ -259,6 +396,25 @@ describe('graph validation for branch nodes', () => {
 
     expect(gate.branches).toEqual(['left', 'right']);
     expect(gate.branchMap).toEqual({ pass: 'left', fail: 'right' });
+  });
+
+  it('accepts an agent-mode judgement with prompt, model and schema', () => {
+    const graphInput = valid();
+    graphInput.nodes[2] = agentBranchNode();
+
+    const result = validateGraph(graphInput);
+    const gate = result.nodes.find((node) => node.id === 'gate')!;
+
+    expect(gate.mode).toBe('agent');
+    expect(gate.branches).toEqual(['left', 'right']);
+  });
+
+  it('rejects an agent-mode judgement missing its prompt at save time', () => {
+    const graphInput = valid();
+    graphInput.nodes[2] = agentBranchNode({ prompt: '' });
+
+    expect(() => validateGraph(graphInput)).toThrow(BadRequestException);
+    expect(() => validateGraph(graphInput)).toThrow(/prompt/);
   });
 
   it('rejects an unparseable formula at save time', () => {

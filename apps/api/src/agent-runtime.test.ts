@@ -28,6 +28,7 @@ import type {
   StopContainerOptions,
 } from './container-runner';
 import { ContainerStopTimeoutError } from './container-runner';
+import { DECISION_FILE, DECISION_RESULT_FILE } from './branch';
 
 const dirs: string[] = [];
 let dataRoot = '';
@@ -490,6 +491,269 @@ describe('AgentNodeExecutor', () => {
   });
 });
 
+describe('AgentNodeExecutor decision mode', () => {
+  const resultSchema = {
+    type: 'object',
+    required: ['pass', 'reason'],
+    properties: {
+      pass: { type: 'boolean' },
+      reason: { type: 'string', minLength: 1 },
+      score: { type: 'number' },
+    },
+  };
+
+  const decisionExecution = (overrides: Partial<AgentExecution> = {}): AgentExecution =>
+    execution({
+      nodeId: 'gate',
+      nodeName: '评审判断',
+      roleCard: null,
+      model: 'deepseek/deepseek-flash',
+      prompt: '判断上游交付物是否达标。',
+      outputs: null,
+      artifactSpecs: [],
+      timeoutMs: 50,
+      decision: {
+        resultFile: DECISION_RESULT_FILE,
+        resultSchema,
+        branchMap: { pass: 'left', fail: 'right' },
+      },
+      ...overrides,
+    });
+
+  function decisionRuntime(judgment?: unknown, overrides: Partial<AgentRuntime> = {}) {
+    return {
+      execute: vi.fn(async (input: AgentExecution) => {
+        if (judgment !== undefined) {
+          mkdirSync(input.nodeDir, { recursive: true });
+          writeFileSync(
+            path.join(input.nodeDir, DECISION_RESULT_FILE),
+            typeof judgment === 'string' ? judgment : JSON.stringify(judgment),
+            'utf8',
+          );
+        }
+        return {
+          ok: true as const,
+          summary: 'judged',
+          usage: {
+            sessionId: 'decision-session-1',
+            provider: 'deepseek',
+            model: 'deepseek/deepseek-flash',
+            tokensUsed: 123,
+            transcriptPath: 'harness-sessions/run-1/gate/decision-session-1/transcript.jsonl',
+          },
+        };
+      }),
+      cancel: vi.fn(async () => {}),
+      shutdown: vi.fn(async () => {}),
+      ...overrides,
+    } as AgentRuntime;
+  }
+
+  const decisionSink = () => ({
+    done: vi.fn(async () => {}),
+    fail: vi.fn(async () => {}),
+    usage: vi.fn(async () => {}),
+  });
+
+  it('selects the pass branch and writes the decision deliverable', async () => {
+    const sink = decisionSink();
+    const audit = { record: vi.fn(async () => {}) };
+    const input = decisionExecution();
+
+    await new AgentNodeExecutor(
+      decisionRuntime({
+        pass: true,
+        reason: '得分 82，达到阈值。',
+        branch: 'left',
+        score: 82,
+      }),
+      sink,
+      audit,
+    ).run(input);
+
+    expect(sink.done).toHaveBeenCalledWith('run-1', 'gate', '得分 82，达到阈值。', {
+      selected: 'left',
+      pass: true,
+    });
+    expect(sink.fail).not.toHaveBeenCalled();
+    expect(sink.usage).toHaveBeenCalledWith(
+      expect.objectContaining({
+        runId: 'run-1',
+        nodeId: 'gate',
+        round: 1,
+        attempt: 1,
+        sessionId: 'decision-session-1',
+        tokensUsed: 123,
+        transcriptPath:
+          'harness-sessions/run-1/gate/decision-session-1/transcript.jsonl',
+      }),
+    );
+    const artifact = JSON.parse(
+      readFileSync(path.join(input.nodeDir, DECISION_FILE), 'utf8'),
+    );
+    expect(artifact).toMatchObject({
+      mode: 'agent',
+      pass: true,
+      reason: '得分 82，达到阈值。',
+      selected: 'left',
+    });
+    expect(audit.record).toHaveBeenCalledWith(
+      null,
+      'branch.agent.completed',
+      'run-1',
+      expect.objectContaining({
+        nodeId: 'gate',
+        pass: true,
+        reason: '得分 82，达到阈值。',
+        selected: 'left',
+      }),
+    );
+  });
+
+  it('selects the fail branch for a false verdict', async () => {
+    const sink = decisionSink();
+
+    await new AgentNodeExecutor(
+      decisionRuntime({
+        pass: false,
+        reason: '得分 41，低于阈值。',
+        branch: 'right',
+        score: 41,
+      }),
+      sink,
+      { record: vi.fn(async () => {}) },
+    ).run(decisionExecution());
+
+    expect(sink.done).toHaveBeenCalledWith('run-1', 'gate', '得分 41，低于阈值。', {
+      selected: 'right',
+      pass: false,
+    });
+  });
+
+  it('fails the node when the judgment violates the result schema', async () => {
+    const sink = decisionSink();
+
+    await new AgentNodeExecutor(
+      decisionRuntime({ pass: true, reason: 'ok', score: '82' }),
+      sink,
+      { record: vi.fn(async () => {}) },
+    ).run(decisionExecution());
+
+    expect(sink.done).not.toHaveBeenCalled();
+    expect(sink.fail).toHaveBeenCalledWith(
+      'run-1',
+      'gate',
+      expect.stringContaining('schema'),
+      { retryable: false },
+    );
+    expect(sink.fail).toHaveBeenCalledWith(
+      'run-1',
+      'gate',
+      expect.not.stringContaining('selected'),
+      expect.anything(),
+    );
+  });
+
+  it('fails the node when the agent wrote no judgment file, even if a stale one exists', async () => {
+    const sink = decisionSink();
+    const input = decisionExecution();
+    mkdirSync(input.nodeDir, { recursive: true });
+    writeFileSync(
+      path.join(input.nodeDir, DECISION_RESULT_FILE),
+      JSON.stringify({ pass: true, reason: '上一轮结果' }),
+      'utf8',
+    );
+
+    await new AgentNodeExecutor(decisionRuntime(undefined), sink, {
+      record: vi.fn(async () => {}),
+    }).run(input);
+
+    expect(sink.done).not.toHaveBeenCalled();
+    expect(sink.fail).toHaveBeenCalledWith(
+      'run-1',
+      'gate',
+      expect.stringContaining(DECISION_RESULT_FILE),
+      { retryable: false },
+    );
+  });
+
+  it('fails the node on timeout, cancels the session and never selects a branch', async () => {
+    const sink = decisionSink();
+    const runtime = decisionRuntime(undefined, {
+      execute: vi.fn(() => new Promise(() => {})),
+    });
+
+    await new AgentNodeExecutor(runtime, sink, {
+      record: vi.fn(async () => {}),
+    }).run(decisionExecution({ timeoutMs: 10 }));
+
+    expect(runtime.cancel).toHaveBeenCalledWith({ runId: 'run-1', nodeId: 'gate' });
+    expect(sink.done).not.toHaveBeenCalled();
+    expect(sink.fail).toHaveBeenCalledWith(
+      'run-1',
+      'gate',
+      expect.stringContaining('超时'),
+      { retryable: false },
+    );
+  });
+
+  it('meters the session that settles while the timeout is being enforced', async () => {
+    const sink = decisionSink();
+    let settle!: (outcome: Awaited<ReturnType<AgentRuntime['execute']>>) => void;
+    const running = new Promise<Awaited<ReturnType<AgentRuntime['execute']>>>((resolve) => {
+      settle = resolve;
+    });
+    const runtime = decisionRuntime(undefined, {
+      execute: vi.fn(() => running),
+      cancel: vi.fn(async () => {
+        settle({
+          ok: false,
+          cancelled: true,
+          error: 'harness 会话被取消',
+          usage: { tokensUsed: 42, transcriptPath: 'sessions/gate/cancelled.jsonl' },
+        });
+      }),
+    });
+
+    await new AgentNodeExecutor(runtime, sink, {
+      record: vi.fn(async () => {}),
+    }).run(decisionExecution({ timeoutMs: 10 }));
+
+    expect(sink.usage).toHaveBeenCalledWith(
+      expect.objectContaining({ tokensUsed: 42, transcriptPath: 'sessions/gate/cancelled.jsonl' }),
+    );
+    expect(sink.done).not.toHaveBeenCalled();
+    expect(sink.fail).toHaveBeenCalledWith(
+      'run-1',
+      'gate',
+      expect.stringContaining('超时'),
+      { retryable: false },
+    );
+  });
+
+  it('removes the decision deliverable when node.done is rejected', async () => {
+    const sink = decisionSink();
+    sink.done = vi.fn(async () => {
+      throw new Error('node is cancelled');
+    });
+    const input = decisionExecution();
+
+    await new AgentNodeExecutor(
+      decisionRuntime({ pass: true, reason: '达标。', branch: 'left' }),
+      sink,
+      { record: vi.fn(async () => {}) },
+    ).run(input);
+
+    expect(sink.fail).toHaveBeenCalledWith(
+      'run-1',
+      'gate',
+      expect.stringContaining('完成事件写入失败'),
+      { retryable: false },
+    );
+    expect(existsSync(path.join(input.nodeDir, DECISION_FILE))).toBe(false);
+  });
+});
+
 describe('ContainerAgentRuntime', () => {
   it('starts a labeled harness container with the sandbox mounts and pi environment', async () => {
     const runner = new FakeContainerRunner();
@@ -679,6 +943,54 @@ describe('ContainerAgentRuntime', () => {
     const control = runner.mountSource(runner.specs[0], '/control');
     expect(existsSync(path.join(control, 'execution.json'))).toBe(true);
     expect(existsSync(path.join(runner.mountSource(runner.specs[0], '/agent')))).toBe(false);
+  });
+
+  it('runs a decision session without a role card and puts the schema in the brief', async () => {
+    const runner = new FakeContainerRunner();
+    let sent: any;
+    runner.waitImpl = async (id) => {
+      const control = runner.mountSource(runner.specFor(id), '/control');
+      sent = JSON.parse(readFileSync(path.join(control, 'execution.json'), 'utf8'));
+      runner.writeResult(id, { ok: true, stopReason: 'end_turn', sessionId: 'session-1' });
+      return { exitCode: 0 };
+    };
+    const runtime = runtimeWith(runner);
+    const resultSchema = {
+      type: 'object',
+      required: ['pass', 'reason'],
+      properties: { pass: { type: 'boolean' }, reason: { type: 'string' } },
+    };
+
+    const outcome = await runtime.execute(
+      execution({
+        nodeId: 'gate',
+        nodeName: '评审判断',
+        roleCard: null,
+        model: 'deepseek/deepseek-flash',
+        prompt: '判断上游交付物是否达标。',
+        outputs: null,
+        artifactSpecs: [],
+        timeoutMs: 45_000,
+        decision: {
+          resultFile: DECISION_RESULT_FILE,
+          resultSchema,
+          branchMap: { pass: 'left', fail: 'right' },
+        },
+      }),
+    );
+
+    expect(outcome.ok).toBe(true);
+    expect(runner.specs).toHaveLength(1);
+    expect(sent.timeoutMs).toBe(45_000);
+    expect(sent.brief.roleCard).toBeNull();
+    expect(sent.brief.decision).toEqual({
+      resultFile: '/work/decision-result.json',
+      resultSchema,
+      passBranch: 'left',
+      failBranch: 'right',
+    });
+    expect(sent.prompt).toContain('/work/decision-result.json');
+    expect(sent.prompt).toContain('"pass"');
   });
 
   it('reports a missing model credential before starting a container', async () => {

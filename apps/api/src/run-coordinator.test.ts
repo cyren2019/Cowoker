@@ -46,9 +46,10 @@ function runningState() {
 }
 
 function coordinatorWith(runner: Runner) {
+  const pipeline = { nodes: [{ id: 'A', type: 'agent', deps: [] }] };
   const pool = {
     query: vi.fn(async () => ({
-      rows: [{ id: 'run-1', state: runningState() }],
+      rows: [{ id: 'run-1', state: runningState(), pipeline }],
     })),
   };
   const calls: string[] = [];
@@ -170,7 +171,9 @@ function toolRun(status: 'ready' | 'waiting_external', nodeId: string) {
 
 function toolCoordinator(run: ReturnType<typeof toolRun>) {
   const pool = {
-    query: vi.fn(async () => ({ rows: [{ id: 'run-1', state: run.state }] })),
+    query: vi.fn(async () => ({
+      rows: [{ id: 'run-1', state: run.state, pipeline: run.pipeline }],
+    })),
   };
   const runs = {
     appendSystem: vi.fn(async () => run.state),

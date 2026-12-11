@@ -82,6 +82,14 @@ export interface GraphNode {
   mode?: 'formula' | 'agent';
   /** Restricted formula over the `nodes.*` / `env.*` namespace. */
   formula?: string;
+  /** Agent mode: instructions for the judging session. */
+  prompt?: string;
+  /** Agent mode: JSON Schema the returned judgment must satisfy. */
+  resultSchema?: unknown;
+  /** Agent mode: judging session deadline in seconds. */
+  timeoutSeconds?: number;
+  /** Agent mode: judging model in `provider/model` form. */
+  model?: string;
   /** Boolean verdict → target node id (true/pass or false/fail). */
   branchMap?: { pass?: string; fail?: string };
   /** Constants readable as `env.{key}` from the formula. */

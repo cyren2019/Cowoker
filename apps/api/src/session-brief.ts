@@ -32,6 +32,15 @@ export interface BriefRoleCard {
   outputs: string;
 }
 
+/** Agent-mode branch contract: the schema and the file the judgment lands in. */
+export interface BriefDecision {
+  /** Path as seen inside the harness container. */
+  resultFile: string;
+  resultSchema: unknown;
+  passBranch: string;
+  failBranch: string;
+}
+
 export interface SessionSandbox {
   network: 'enabled' | 'disabled';
   writable: string[];
@@ -55,6 +64,8 @@ export interface SessionBrief {
   outputs: string | null;
   artifactSpecs: OutputSpec[];
   sandbox: SessionSandbox;
+  /** Present for an agent-evaluated branch node. */
+  decision: BriefDecision | null;
   task: string;
 }
 
@@ -131,6 +142,7 @@ export interface BuildSessionBriefInput {
   upstream: BriefUpstreamInput[];
   outputs: string | null;
   artifactSpecs: OutputSpec[];
+  decision?: BriefDecision | null;
   task: string | null;
 }
 
@@ -154,6 +166,7 @@ export function buildSessionBrief(input: BuildSessionBriefInput): SessionBrief {
     upstream,
     outputs: input.outputs?.trim() || null,
     artifactSpecs: input.artifactSpecs,
+    decision: input.decision ?? null,
     sandbox: {
       network: 'enabled',
       writable: [HARNESS_WORK_DIR],
@@ -201,6 +214,25 @@ export function renderSessionBriefPrompt(brief: SessionBrief): string {
     lines.push('上游产物：无');
   }
   lines.push('');
+
+  if (brief.decision) {
+    lines.push('## 判断输出');
+    lines.push(
+      `- 把结构化判断写成 JSON 对象，写入 ${brief.decision.resultFile}（必须写出）。`,
+    );
+    lines.push(
+      `- pass 分支：${brief.decision.passBranch}（pass=true）；fail 分支：${brief.decision.failBranch}（pass=false）。`,
+    );
+    lines.push(
+      '- 判断必须包含布尔值 pass、非空理由 reason 与分支 branch；branch 必须等于 pass 映射的目标。',
+    );
+    lines.push('- 结果必须满足以下 JSON Schema：');
+    lines.push('```json');
+    lines.push(JSON.stringify(brief.decision.resultSchema, null, 2));
+    lines.push('```');
+    lines.push('- 未写结果、结果不合 schema 或超时都会让节点失败，不会走默认分支。');
+    lines.push('');
+  }
 
   lines.push('## 输出声明');
   lines.push(`- 输出说明：${brief.outputs ?? '未声明'}`);

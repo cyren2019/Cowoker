@@ -241,16 +241,40 @@ function ProjectsPage() {
 /** One place for the branch node fields the canvas creates or restores. */
 function branchDefaults(node?: GraphNode): Pick<
   GraphNode,
-  'mode' | 'formula' | 'branchMap' | 'branches' | 'env'
+  | 'mode'
+  | 'formula'
+  | 'prompt'
+  | 'resultSchema'
+  | 'timeoutSeconds'
+  | 'model'
+  | 'branchMap'
+  | 'branches'
+  | 'env'
 > {
   return {
-    mode: 'formula',
+    mode: node?.mode ?? 'formula',
     formula: node?.formula ?? '',
+    prompt: node?.prompt ?? '',
+    resultSchema: node?.resultSchema,
+    timeoutSeconds: node?.timeoutSeconds,
+    model: node?.model ?? '',
     branchMap: node?.branchMap ?? {},
     branches: node?.branches ?? [],
     env: node?.env ?? {},
   };
 }
+
+/** Default contract the platform enforces for an agent judgment anyway. */
+const DEFAULT_RESULT_SCHEMA = {
+  type: 'object',
+  required: ['pass', 'reason', 'branch'],
+  properties: {
+    pass: { type: 'boolean' },
+    reason: { type: 'string', minLength: 1 },
+    branch: { type: 'string', minLength: 1 },
+  },
+  additionalProperties: true,
+};
 
 function ProjectPage({ account, projectId }: { account: Account; projectId: string }) {
   const [project, setProject] = useState<Project | null>(null);
@@ -693,6 +717,54 @@ function EnvEditor({
   );
 }
 
+function ResultSchemaEditor({
+  schema,
+  onChange,
+}: {
+  schema?: unknown;
+  onChange: (schema: unknown) => void;
+}) {
+  const [draft, setDraft] = useState(() =>
+    JSON.stringify(schema ?? DEFAULT_RESULT_SCHEMA, null, 2),
+  );
+  const [error, setError] = useState('');
+
+  const apply = (): void => {
+    try {
+      const parsed: unknown = JSON.parse(draft);
+      if (
+        typeof parsed !== 'boolean' &&
+        (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))
+      ) {
+        throw new Error('结果 schema 必须是 JSON 对象或布尔值');
+      }
+      onChange(parsed);
+      setError('');
+    } catch (caught: any) {
+      setError(caught.message);
+    }
+  };
+
+  return (
+    <div className="form" style={{ maxWidth: 'none' }}>
+      <label>
+        结果 JSON Schema
+        <textarea
+          value={draft}
+          onChange={(event) => setDraft(event.target.value)}
+          spellCheck={false}
+        />
+      </label>
+      {error && <div className="error">{error}</div>}
+      <div className="actions">
+        <button type="button" className="ghost" onClick={apply}>
+          应用 schema
+        </button>
+      </div>
+    </div>
+  );
+}
+
 function NodeInspector({
   node,
   nodes,
@@ -720,6 +792,7 @@ function NodeInspector({
   }
 
   const branchMap = node.branchMap ?? {};
+  const branchMode = node.mode ?? 'formula';
   const branchTargets = nodes.filter((item) => item.id !== node.id);
   const setBranchTarget = (verdict: 'pass' | 'fail', targetId: string): void => {
     const nextMap = { ...branchMap, [verdict]: targetId || undefined };
@@ -729,7 +802,12 @@ function NodeInspector({
     onNodesChange((current) =>
       current.map((item) => {
         if (item.id === node.id) {
-          return { ...item, mode: 'formula', branchMap: nextMap, branches: mapped };
+          return {
+            ...item,
+            mode: node.mode ?? 'formula',
+            branchMap: nextMap,
+            branches: mapped,
+          };
         }
         if (mapped.includes(item.id)) return { ...item, deps: [node.id] };
         if ((item.deps ?? []).includes(node.id)) {
@@ -764,7 +842,17 @@ function NodeInspector({
                     type,
                     ...branchDefaults(node),
                   }
-                : { type, branches: [], branchMap: undefined, formula: undefined, mode: undefined },
+                : {
+                    type,
+                    branches: [],
+                    branchMap: undefined,
+                    formula: undefined,
+                    mode: undefined,
+                    prompt: undefined,
+                    resultSchema: undefined,
+                    timeoutSeconds: undefined,
+                    model: undefined,
+                  },
             );
           }}
         >
@@ -792,19 +880,91 @@ function NodeInspector({
       {node.type === 'branch' && (
         <>
           <label>
-            公式
-            <textarea
-              value={node.formula ?? ''}
-              onChange={(event) => onChange({ formula: event.target.value, mode: 'formula' })}
-              placeholder='nodes.calc.result.score >= env.minScore'
-              spellCheck={false}
-            />
+            评估方式
+            <select
+              value={branchMode}
+              onChange={(event) => {
+                const mode = event.target.value as 'formula' | 'agent';
+                onChange(
+                  mode === 'agent'
+                    ? {
+                        mode,
+                        resultSchema: node.resultSchema ?? DEFAULT_RESULT_SCHEMA,
+                        timeoutSeconds: node.timeoutSeconds ?? 300,
+                        model: node.model ?? '',
+                      }
+                    : { mode },
+                );
+              }}
+            >
+              <option value="formula">受限公式</option>
+              <option value="agent">agent 评估</option>
+            </select>
           </label>
-          <p className="hint">
-            可用比较（== != &lt; &lt;= &gt; &gt;=）、布尔（&amp;&amp; || !）与算术（+ - * / %）；
-            字符串只能用 == / != 比较。变量：env.key、nodes.id.status/round/assignee、
-            nodes.id.result.path（仅工具节点）。禁止函数调用、赋值与访问器。
-          </p>
+          {branchMode === 'formula' && (
+            <>
+              <label>
+                公式
+                <textarea
+                  value={node.formula ?? ''}
+                  onChange={(event) => onChange({ formula: event.target.value, mode: 'formula' })}
+                  placeholder='nodes.calc.result.score >= env.minScore'
+                  spellCheck={false}
+                />
+              </label>
+              <p className="hint">
+                可用比较（== != &lt; &lt;= &gt; &gt;=）、布尔（&amp;&amp; || !）与算术（+ - * / %）；
+                字符串只能用 == / != 比较。变量：env.key、nodes.id.status/round/assignee、
+                nodes.id.result.path（仅工具节点）。禁止函数调用、赋值与访问器。
+              </p>
+            </>
+          )}
+          {branchMode === 'agent' && (
+            <>
+              <label>
+                模型（provider/model）
+                <input
+                  value={node.model ?? ''}
+                  onChange={(event) => onChange({ model: event.target.value })}
+                  placeholder="deepseek/deepseek-flash"
+                />
+              </label>
+              <label>
+                评估 prompt
+                <textarea
+                  value={node.prompt ?? ''}
+                  onChange={(event) => onChange({ prompt: event.target.value })}
+                  placeholder="依据上游交付物判断是否达标，并说明理由。"
+                  spellCheck={false}
+                />
+              </label>
+              <label>
+                超时（秒）
+                <input
+                  type="number"
+                  min="1"
+                  step="1"
+                  value={node.timeoutSeconds ?? ''}
+                  onChange={(event) =>
+                    onChange({
+                      timeoutSeconds: event.target.value
+                        ? Number(event.target.value)
+                        : undefined,
+                    })
+                  }
+                />
+              </label>
+              <ResultSchemaEditor
+                key={node.id}
+                schema={node.resultSchema}
+                onChange={(resultSchema) => onChange({ resultSchema })}
+              />
+              <p className="hint">
+                智能体把判断写入 /work/decision-result.json。平台校验 schema 且要求布尔
+                pass 与非空 reason；超时或不合法则节点失败，不会默认选分支。
+              </p>
+            </>
+          )}
           <label>
             pass 分支
             <select
@@ -834,9 +994,13 @@ function NodeInspector({
             </select>
           </label>
           <p className="hint">
-            公式求值为 true 走 pass，false 走 fail；未选中的下游及其后代标记 skipped。
+            {branchMode === 'formula'
+              ? '公式求值为 true 走 pass，false 走 fail；未选中的下游及其后代标记 skipped。'
+              : 'agent 判定 pass 走 pass 分支，false 走 fail 分支；未选中的下游及其后代标记 skipped。'}
           </p>
-          <EnvEditor key={node.id} env={node.env} onChange={(env) => onChange({ env })} />
+          {branchMode === 'formula' && (
+            <EnvEditor key={node.id} env={node.env} onChange={(env) => onChange({ env })} />
+          )}
         </>
       )}
       {node.type === 'human' && (

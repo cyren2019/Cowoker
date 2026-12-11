@@ -44,6 +44,14 @@ export interface GraphNode {
   /** Branch node: `formula` is the default evaluation mode (ticket #15 adds agent). */
   mode?: 'formula' | 'agent';
   formula?: string;
+  /** Agent mode: instructions for the judging session. */
+  prompt?: string;
+  /** Agent mode: JSON Schema the returned judgment must satisfy. */
+  resultSchema?: unknown;
+  /** Agent mode: judging session deadline in seconds. */
+  timeoutSeconds?: number;
+  /** Agent mode: judging model in `provider/model` form. */
+  model?: string;
   /** Branch verdict (`pass`/`fail`) → target node id. */
   branchMap?: BranchMap;
   /** Constants readable as `env.{key}` from a branch formula. */
