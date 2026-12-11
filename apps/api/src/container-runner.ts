@@ -12,6 +12,9 @@ export const COWOKER_LABELS = {
 
 export const HARNESS_CONTAINER_KIND = 'harness';
 
+/** How often `wait` inspects a running container; the socket call itself is short. */
+const WAIT_POLL_MS = 500;
+
 export interface ContainerMount {
   /** Host path. */
   source: string;
@@ -286,23 +289,36 @@ export class DockerContainerRunner implements ContainerRunner {
     return rows.map(toContainerInfo).filter((container) => container.id);
   }
 
+  /**
+   * Docker Desktop drops long-lived `/wait` requests on the socket after a few
+   * seconds, which used to fail a still-running harness. Poll the container
+   * state with short requests instead; each one is safe to retry on its own.
+   */
   async wait(id: string): Promise<{ exitCode: number }> {
-    const response = await this.transport.request({
-      method: 'POST',
-      path: `/containers/${id}/wait?condition=not-running`,
-      timeoutMs: 0,
-    });
-    if (response.status === 404) throw new ContainerRunnerError(`容器不存在：${id}`);
-    if (response.status >= 400) {
-      throw new ContainerRunnerError(
-        `等待容器结束失败（HTTP ${response.status}）：${dockerMessage(response)}`,
-      );
+    for (;;) {
+      const response = await this.transport.request({
+        method: 'GET',
+        path: `/containers/${id}/json`,
+        timeoutMs: 30_000,
+      });
+      if (response.status === 404) throw new ContainerRunnerError(`容器不存在：${id}`);
+      if (response.status >= 400) {
+        throw new ContainerRunnerError(
+          `等待容器结束失败（HTTP ${response.status}）：${dockerMessage(response)}`,
+        );
+      }
+      const state = parseJson(response)?.State;
+      if (!state || typeof state.Running !== 'boolean') {
+        throw new ContainerRunnerError('等待容器结束失败：Docker 未返回容器状态');
+      }
+      if (!state.Running) {
+        if (typeof state.ExitCode !== 'number') {
+          throw new ContainerRunnerError('等待容器结束失败：Docker 未返回退出码');
+        }
+        return { exitCode: state.ExitCode };
+      }
+      await new Promise((resolve) => setTimeout(resolve, WAIT_POLL_MS));
     }
-    const statusCode = parseJson(response)?.StatusCode;
-    if (typeof statusCode !== 'number') {
-      throw new ContainerRunnerError('等待容器结束失败：Docker 未返回退出码');
-    }
-    return { exitCode: statusCode };
   }
 
   async logs(id: string, options: LogContainerOptions = {}): Promise<string> {

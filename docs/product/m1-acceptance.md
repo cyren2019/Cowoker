@@ -11,35 +11,34 @@ M1 的出口标准：一条 **agent → 人工 → agent** 的流水线完整跑
 
 真实模式下每个智能体节点一个 pi 容器；人工节点一个 code-server 容器。两者都需要 Docker。
 
-当前状态（2026-12-10）：第 2 项已在本机 fake harness 下执行真实 API 重启并通过（`RECOVERY OK`）；第 4 项由单测与本轮 fake 模式 smoke 覆盖；第 1、3、5 项需要真实凭据与第二个成员环境执行后勾选。
+当前状态（2026-12-11）：五项均已在真实 pi + DeepSeek 环境执行通过（`M1 E2E OK`，API 以 production + container 运行，项目凭据与第二成员 `e2e-peer`）。此前发现的 Docker Desktop 长连接 `/wait` 超时已改为短轮询容器状态（`container-runner.ts`）。
 
 ## 检查表
 
-- [ ] **真实 pi + DeepSeek 凭据跑通 agent → 人工 → agent；人工节点通过 code-server 完成**
+- [x] **真实 pi + DeepSeek 凭据跑通 agent → 人工 → agent；人工节点通过 code-server 完成**
   - 脚本：`npm run e2e:real`（`scripts/e2e-real.mjs`）。它创建角色卡、真实项目与凭据，跑完整三段流水线；人工节点先打开 code-server 工作区，再用 `docker exec` 在该容器的工作目录写 `notes/plan.md`（等价于在 IDE 中编辑），随后提交。
   - `docker exec` 失败时脚本会计 FAIL，并回退文件 API 只为让后续检查继续，不把回退当作验收。
-  - 状态：脚本与前置检查已就绪；需配置真实凭据与 harness 镜像后执行，通过后勾选。
+  - 状态：2026-12-11 真实 DeepSeek 凭据下通过；两个智能体节点均为真实 pi 会话（transcript 与 usage 可查）。
 - [x] **运行中重启 API，中断节点重跑，运行继续完成**
   - fake 模式（确定、可重复）：`FAKE_HARNESS_DELAY_MS=10000`，运行中执行 `RESTART_CMD`：
     `ADMIN_PASSWORD=... RESTART_CMD="..." npm run recovery`
   - 真实模式：同一脚本，设置 `RECOVERY_CREDENTIAL`/`RECOVERY_MODEL`（脚本建角色卡与输出声明），把 `RESTART_CMD` 指向 `docker restart <api-container>`；pi 会话需要足够长的窗口，脚本在节点 `running` 后立即重启。
   - 单测：`run-coordinator.test.ts`（启动恢复、旧容器清理）、`agent-runtime.test.ts`（重试语义）。
   - 状态：2026-12-10 在本机 fake harness 下实际重启 API，输出 `RECOVERY OK`（node.fail → node.retry → 完成）。
-- [ ] **共享目录冲突提示与输出声明检查在演示中可见**
+- [x] **共享目录冲突提示与输出声明检查在演示中可见**
   - 冲突：`e2e-real.mjs` 用第二个成员（`PEER_USER`/`PEER_PASSWORD`）在成员打开工作区后修改共享目录，提交返回 409 并列出文件；带 `confirmSharedChanges: true` 重试完成。未设置第二个成员时该检查计 FAIL（负责人本人写入不触发冲突）。Web 端弹出确认框（`submitWithSharedConfirmation`）。
-  - 输出声明：`npm run smoke` 中人工节点缺 `notes/*.md` 时提交返回 400 与缺失声明（本轮通过）；`e2e-real.mjs` 用不存在的必需 glob 验证智能体节点 `failed`。
-  - 状态：输出声明已由 smoke 验证；共享冲突需要第二个成员环境执行后勾选。
+  - 输出声明：`npm run smoke` 中人工节点缺 `notes/*.md` 时提交返回 400 与缺失声明；`e2e-real.mjs` 用不存在的必需 glob 验证智能体节点 `failed`。
+  - 状态：2026-12-11 两项均通过（409 列出 `peer-note.md`；缺输出返回 `缺少必需输出：…`）。
 - [x] **缺凭据、取消、缺输出都有可读提示并写审计**
   - 缺凭据：`agent-runtime.test.ts` 断言真实运行时在凭据缺失时返回可读、可重试错误并写 `agent.runtime.failed` 审计；`e2e-real.mjs` 在真实环境做同样检查。
-  - 取消：本轮 `npm run smoke` 通过（`SMOKE OK`），取消运行后状态 `cancelled`、节点 `cancelled`、单活跃约束释放；`runs-cancel.test.ts` 断言 `run.node.cancel` 审计与运行时停止。
+  - 取消：`npm run smoke` 通过（`SMOKE OK`），取消运行后状态 `cancelled`、节点 `cancelled`、单活跃约束释放；`runs-cancel.test.ts` 断言 `run.node.cancel` 审计与运行时停止。
   - 缺输出：`agent-runtime.test.ts` 断言 `agent.artifacts.missing` 审计；人工提交缺输出/缺文字结论会写 `run.node.submitRejected` 审计（`runs-workspace.test.ts`）。
   - 审计没有查询 API（M3 权限矩阵时补），当前以单测断言写入为准。
-- [ ] **smoke/E2E 与 README/实施计划更新；M1 出口检查表通过**
-  - `npm run check`（类型检查 + 全部单测 + harness 契约测试，本轮通过）
-  - `npm run smoke`（fake harness，本轮通过）
-  - `npm run e2e:real`（真实凭据环境，待执行）
+- [x] **smoke/E2E 与 README/实施计划更新；M1 出口检查表通过**
+  - `npm run check`（类型检查 + 全部单测 + harness 契约测试）
+  - `npm run smoke`（fake harness）
+  - `npm run e2e:real`（真实凭据环境，`M1 E2E OK`）
   - 文档：本表、README「M1 验收」、实施计划的 M1 出口。
-  - 状态：脚本与文档已更新；「检查表通过」等待上面真实环境验收后勾选。
 
 ## 执行命令
 

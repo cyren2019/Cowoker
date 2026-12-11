@@ -275,6 +275,12 @@ async function runMainPipeline(roleCardVersionId, adminId) {
 async function checkMissingArtifact(roleCardVersionId) {
   console.log('\n== 缺必需输出错误路径 ==');
   const projectId = await createProject(unique('M1 缺输出'));
+  if (!check(Boolean(projectId), '创建缺输出项目')) return;
+  const credential = await admin.request('PUT', `/projects/${projectId}/credentials/${provider}`, {
+    secret: CREDENTIAL,
+    format: CREDENTIAL_FORMAT,
+  });
+  check(isOk(credential.status), `保存 ${provider} 模型凭据 (${credential.status})`);
   const glob = `missing-${Date.now()}.md`;
   const graph = {
     nodes: [
@@ -302,6 +308,7 @@ async function checkMissingArtifact(roleCardVersionId) {
 async function checkCancellation(roleCardVersionId) {
   console.log('\n== 取消路径 ==');
   const projectId = await createProject(unique('M1 取消'));
+  if (!check(Boolean(projectId), '创建取消项目')) return;
   await saveGraph(projectId, {
     nodes: [
       agentNode('work', '取消节点', [], roleCardVersionId, [
@@ -337,6 +344,7 @@ async function checkSharedConflict(adminId) {
     return;
   }
   const projectId = await createProject(unique('M1 冲突'));
+  if (!check(Boolean(projectId), '创建冲突项目')) return;
   const added = await admin.request('POST', `/projects/${projectId}/members`, {
     username: PEER_USER,
   });

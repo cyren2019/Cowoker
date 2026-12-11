@@ -155,6 +155,8 @@ API_BASE=http://127.0.0.1:8080/api npm run e2e:real
 
 `scripts/e2e-real.mjs` 先做前置检查：无凭据的真实智能体节点必须是可读的预检失败（fake 模式下会拒绝运行，避免把假产出当验收）。通过后覆盖：真实 agent → 人工（打开 code-server 并在容器内写入计划）→ 真实 agent、缺必需输出、取消、共享目录冲突（第二成员修改 → 提交 409 → 确认后完成）。`E2E_CREDENTIAL` 不会打印。共享冲突必须由 `PEER_USER`/`PEER_PASSWORD` 的第二个成员产生；未设置时该项计 FAIL。code-server 写入失败同样计 FAIL，文件 API 只用于让后续检查继续。
 
+2026-12-11 已在真实 pi + DeepSeek 环境跑通：`M1 E2E OK`。同一轮还修掉了 Docker Desktop 上 `/containers/{id}/wait` 长连接被提前断开的问题，改为短轮询容器状态。
+
 第二个成员在 M3 账号管理之前用辅助脚本预置（密码走环境变量）：
 
 ```bash
@@ -195,11 +197,10 @@ scripts         端到端冒烟、真实模式验收与恢复脚本（lib/ 为�
 - 项目共享目录：创建即建目录、工作区 rw/智能体 ro 挂载、成员平台文本 API 与写审计、打开工作区记基线、提交前列出变化文件并确认（审计），扫描忽略 `.cowoker/`
 - 输出声明：角色卡版本声明必需/可选交付物，节点可实例覆盖（节点字段 `outputs`，也可用 `artifactSpecs`）；人工提交与智能体结束按必需 glob 检查，缺失不能完成；没有必需输出时必须填写文字结论；glob 相对节点目录，`*` 不跨目录、`**` 跨目录、区分大小写、不跟随符号链接；角色卡界面可新增版本并编辑输出声明
 - 运行/系统事件审计、容器化部署与健康检查
-- M1 验收：真实 pi 模式 agent → 人工（code-server）→ agent 脚本、fake 冒烟扩展取消路径、重启恢复脚本、[出口检查表](docs/product/m1-acceptance.md)
+- M1 验收：真实 pi 模式 agent → 人工（code-server）→ agent 脚本、fake 冒烟扩展取消路径、重启恢复脚本、[出口检查表](docs/product/m1-acceptance.md)；2026-12-11 真实 DeepSeek 环境 `M1 E2E OK`
 
 待续（按实施计划）：
 
-- 真实 pi + DeepSeek 环境执行 M1 出口演示（脚本已就绪，需项目凭据与第二个成员）
 - 角色授予、代理角色、完整节点级权限矩阵（M3）
 - 暂停/恢复/取消/退回裁决的 UI、看板、记忆、工具插件
 - 镜像基于锁文件的可复现构建（M5）

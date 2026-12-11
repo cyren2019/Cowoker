@@ -163,12 +163,31 @@ describe('DockerContainerRunner', () => {
     ]);
   });
 
-  it('waits for the container and returns its exit code', async () => {
-    const transport = new FakeTransport(() => json({ StatusCode: 3 }));
+  it('polls container state until it exits and returns the exit code', async () => {
+    let calls = 0;
+    const transport = new FakeTransport(() => {
+      calls += 1;
+      return calls === 1
+        ? json({ State: { Running: true, ExitCode: 0 } })
+        : json({ State: { Running: false, ExitCode: 3 } });
+    });
     const runner = new DockerContainerRunner(transport);
 
     await expect(runner.wait('c6')).resolves.toEqual({ exitCode: 3 });
-    expect(transport.requests[0].path).toBe('/containers/c6/wait?condition=not-running');
+    expect(transport.requests.map((request) => request.path)).toEqual([
+      '/containers/c6/json',
+      '/containers/c6/json',
+    ]);
+    expect(transport.requests.every((request) => request.method === 'GET')).toBe(true);
+  });
+
+  it('reports a missing container while waiting', async () => {
+    const transport = new FakeTransport(() =>
+      json({ message: 'No such container' }, 404),
+    );
+    const runner = new DockerContainerRunner(transport);
+
+    await expect(runner.wait('gone')).rejects.toThrow(/容器不存在/);
   });
 
   it('reads logs through the Docker multiplexed framing', async () => {
