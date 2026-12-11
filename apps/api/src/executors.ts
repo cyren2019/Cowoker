@@ -27,6 +27,8 @@ export interface SubmitRequest {
   input: unknown;
   workspace: string;
   secrets?: Record<string, string>;
+  /** Non-secret environment for subprocess executors; ignored for http. */
+  env?: Record<string, string>;
 }
 
 interface ReturnedArtifact {
@@ -35,7 +37,8 @@ interface ReturnedArtifact {
   sha256?: string;
 }
 
-interface HttpJob {
+/** An in-flight HTTP job the platform polls until `completed`. */
+export interface HttpJob {
   jobId: string;
   manifest: PluginManifest;
   operation: PluginOperation;
@@ -142,6 +145,12 @@ export class ToolExecutor {
     await this.deleteJob(job);
   }
 
+  /** Cancels by stored origin, for a job accepted before a restart. */
+  async cancelAt(origin: string, jobId: string): Promise<void> {
+    this.jobs.delete(jobId);
+    await this.deleteJob({ origin, jobId } as HttpJob);
+  }
+
   private async deleteJob(job: HttpJob): Promise<void> {
     try {
       await fetch(`${job.origin}/jobs/${encodeURIComponent(job.jobId)}`, {
@@ -188,7 +197,7 @@ export class ToolExecutor {
   }
 
   private async runSubprocess(request: SubmitRequest): Promise<ExecutorResult> {
-    const { operation, workspace, secrets = {} } = request;
+    const { operation, workspace, secrets = {}, env = {} } = request;
     const timeoutMs = this.timeoutMs(operation);
     const injected = this.resolveSecrets(operation, secrets);
     const command = operation.executor.command;
@@ -196,7 +205,7 @@ export class ToolExecutor {
 
     const child = spawn(command, operation.executor.args ?? [], {
       cwd: workspace,
-      env: { ...process.env, ...injected },
+      env: { ...process.env, ...env, ...injected },
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
       detached: process.platform !== 'win32',
@@ -268,6 +277,17 @@ export class ToolExecutor {
       null,
     );
     return { status: 'completed', result: payload.result ?? null, artifacts };  }
+
+  /** The in-memory record of an accepted HTTP job, when this process has it. */
+  state(jobId: string): HttpJob | undefined {
+    const job = this.jobs.get(jobId);
+    return job ? { ...job, secrets: { ...job.secrets } } : undefined;
+  }
+
+  /** Rebuilds an accepted job after a restart so polling can continue. */
+  restore(job: HttpJob): void {
+    if (!this.jobs.has(job.jobId)) this.jobs.set(job.jobId, { ...job, secrets: { ...job.secrets } });
+  }
 
   private killTree(child: ChildProcess): void {
     if (!child.pid) return;

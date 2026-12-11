@@ -38,7 +38,47 @@ function runningRun() {
  * Minimal event-store fake: load returns the current run, applyWithRetry reads
  * and updates the same state through a transaction client.
  */
-function serviceWithRun(initial = runningRun()) {
+function toolPipeline() {
+  return {
+    nodes: [
+      {
+        id: 'T',
+        type: 'tool',
+        deps: [],
+        pluginId: 'test.tools',
+        operationId: 'run',
+      },
+    ],
+  };
+}
+
+function waitingToolRun() {
+  const graph = toolPipeline();
+  let state = createRun({ runId: 'run-1', projectId: 'p1', pipeline: graph as any });
+  state = applyEvent(state, { id: 'start-T', type: 'node.start', nodeId: 'T' });
+  state = applyEvent(state, {
+    id: 'external-T',
+    type: 'node.external',
+    nodeId: 'T',
+    jobId: 'job-1',
+  });
+  return {
+    id: 'run-1',
+    project_id: 'p1',
+    pipeline_version_id: 'version-1',
+    status: state.status,
+    version: 1,
+    state,
+    pipeline: graph,
+    created_by: 'account-1',
+    created_at: '2026-12-10T00:00:00.000Z',
+  };
+}
+
+function serviceWithRun(
+  initial = runningRun(),
+  toolJobs?: { cancel: (runId: string, nodeId: string) => Promise<string[]> },
+) {
   let current = initial;
   const client = {
     query: vi.fn(async (sql: string, values?: unknown[]) => {
@@ -71,7 +111,16 @@ function serviceWithRun(initial = runningRun()) {
     shutdown: vi.fn(async () => {}),
     cancel: vi.fn(async () => {}),
   };
-  const service = new RunService(pool as any, projects as any, audit as any, runtime);
+  const service = new RunService(
+    pool as any,
+    projects as any,
+    audit as any,
+    runtime,
+    undefined,
+    undefined,
+    {} as any,
+    toolJobs as any,
+  );
 
   return { service, runtime, audit, projects, getState: () => current.state };
 }
@@ -95,11 +144,34 @@ describe('RunService.cancelNode', () => {
     expect(getState().nodes.A.status).toBe('cancelled');
   });
 
-  it('rejects nodes that are not agent nodes', async () => {
+  it('rejects nodes that are not agent or tool nodes', async () => {
     const { service } = serviceWithRun();
 
     await expect(service.cancelNode(account, 'run-1', 'missing')).rejects.toThrow(
-      /只能取消智能体节点/,
+      /只能取消智能体或工具节点/,
+    );
+  });
+
+  it('cancels a waiting tool node and deletes its external job', async () => {
+    const cancel = vi.fn(async () => ['job-1']);
+    const { service, getState, audit } = serviceWithRun(waitingToolRun(), { cancel });
+
+    const result = await service.cancelNode(account, 'run-1', 'T');
+
+    expect(result.state.nodes.T.status).toBe('cancelled');
+    expect(cancel).toHaveBeenCalledWith('run-1', 'T');
+    expect(getState().nodes.T.status).toBe('cancelled');
+    expect(audit.record).toHaveBeenCalledWith(
+      account,
+      'run.node.cancel',
+      'run-1',
+      expect.objectContaining({ nodeId: 'T', before: 'waiting_external' }),
+    );
+    expect(audit.record).toHaveBeenCalledWith(
+      null,
+      'tool.job.cancelled',
+      'run-1',
+      { nodeId: 'T', jobIds: ['job-1'] },
     );
   });
 

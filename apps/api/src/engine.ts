@@ -41,6 +41,10 @@ export interface NodeState {
   error?: string;
   /** A preflight/auth failure the owner can retry without opening a decision. */
   retryable?: boolean;
+  /** Accepted external job for a tool node in `waiting_external` (§5.8). */
+  jobId?: string;
+  /** Tool-node JSON output; the `nodes.{id}.result.{path}` namespace reads it. */
+  result?: unknown;
 }
 
 export interface ReturnBudget {
@@ -228,7 +232,12 @@ function updateRun(state: RunState): void {
   }
   if (state.status !== 'running') return;
 
-  const progressing = nodes.some((node) => node.status === 'ready' || node.status === 'running');
+  const progressing = nodes.some(
+    (node) =>
+      node.status === 'ready' ||
+      node.status === 'running' ||
+      node.status === 'waiting_external',
+  );
   const fatalFailure = nodes.some((node) => node.status === 'failed' && !node.retryable);
   const cancelled = nodes.some((node) => node.status === 'cancelled');
   if (!progressing && (fatalFailure || cancelled)) state.status = 'awaiting_decision';
@@ -249,6 +258,9 @@ function applyReturn(state: RunState, fromId: string, toId: string, reason: stri
     node.round = state.round;
     node.selected = null;
     delete node.error;
+    delete node.retryable;
+    delete node.jobId;
+    delete node.result;
   }
 }
 
@@ -277,7 +289,10 @@ function nodeDone(state: RunState, event: RunEvent): void {
   const nodeId = event.nodeId;
   ensure(nodeId, 'nodeId required');
   const node = getNode(state, nodeId);
-  ensure(node.status === 'running', `node ${node.id} is ${node.status}, not running`);
+  ensure(
+    node.status === 'running' || node.status === 'waiting_external',
+    `node ${node.id} is ${node.status}, not running`,
+  );
   ensure(!(event.selected && event.return), 'selected and return are exclusive');
   ensure(event.selected || event.return || node.type !== 'branch', `branch ${node.id} needs selected or return`);
 
@@ -289,6 +304,10 @@ function nodeDone(state: RunState, event: RunEvent): void {
   }
 
   node.status = 'done';
+  delete node.jobId;
+  if (node.type === 'tool' && event.result !== undefined) {
+    node.result = event.result;
+  }
 
   if (node.type === 'branch' && event.selected) {
     node.selected = event.selected;
@@ -344,14 +363,29 @@ function mutate(state: RunState, event: RunEvent): void {
     case 'node.done':
       nodeDone(state, event);
       return;
+    case 'node.external': {
+      const nodeId = event.nodeId;
+      ensure(nodeId, 'nodeId required');
+      ensure(typeof event.jobId === 'string' && event.jobId, 'jobId required');
+      const node = getNode(state, nodeId);
+      ensure(node.type === 'tool', `node ${node.id} is not a tool node`);
+      ensure(node.status === 'running', `node ${node.id} is ${node.status}, not running`);
+      node.status = 'waiting_external';
+      node.jobId = event.jobId;
+      return;
+    }
     case 'node.fail': {
       const nodeId = event.nodeId;
       ensure(nodeId, 'nodeId required');
       const node = getNode(state, nodeId);
-      ensure(node.status === 'running', `node ${node.id} is ${node.status}, not running`);
+      ensure(
+        node.status === 'running' || node.status === 'waiting_external',
+        `node ${node.id} is ${node.status}, not running`,
+      );
       node.status = 'failed';
       node.error = event.error ?? 'failed';
       node.retryable = event.retryable === true;
+      delete node.jobId;
       return;
     }
     case 'node.cancel': {
@@ -363,11 +397,12 @@ function mutate(state: RunState, event: RunEvent): void {
       );
       const node = getNode(state, nodeId);
       ensure(
-        node.status === 'running' || node.status === 'ready',
+        node.status === 'running' || node.status === 'ready' || node.status === 'waiting_external',
         `node ${node.id} is ${node.status}, not running or ready`,
       );
       node.status = 'cancelled';
       delete node.retryable;
+      delete node.jobId;
       return;
     }
     case 'node.retry': {
@@ -382,6 +417,7 @@ function mutate(state: RunState, event: RunEvent): void {
       node.status = 'ready';
       delete node.error;
       delete node.retryable;
+      delete node.jobId;
       if (state.status === 'awaiting_decision' && !state.pendingReturn) state.status = 'running';
       return;
     }

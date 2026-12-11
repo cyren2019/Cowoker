@@ -146,6 +146,24 @@ create table if not exists run_events (
 
 create index if not exists run_events_run_seq on run_events(run_id, seq);
 
+-- #13: accepted external tool jobs. Durable so polling resumes after a restart.
+create table if not exists external_jobs (
+  job_id text primary key,
+  run_id text not null references runs(id) on delete cascade,
+  node_id text not null,
+  origin text not null,
+  deadline timestamptz not null,
+  plugin_id text not null,
+  plugin_version text not null,
+  operation_id text not null,
+  status text not null default 'submitted',
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create index if not exists external_jobs_run_node
+  on external_jobs(run_id, node_id, status);
+
 create table if not exists usage_records (
   id bigserial primary key,
   run_id text not null references runs(id) on delete cascade,

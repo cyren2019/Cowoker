@@ -14,6 +14,19 @@ const graphA: Graph = {
   nodes: [{ id: 'A', type: 'agent', deps: [], branches: [] }],
 };
 
+/** A graph whose tool node binds an operation; installed-ness is the test's concern. */
+const toolGraph: Graph = {
+  nodes: [
+    {
+      id: 'T',
+      type: 'tool',
+      deps: [],
+      pluginId: 'test.tools',
+      operationId: 'run',
+    } as any,
+  ],
+};
+
 const graphB: Graph = {
   nodes: [
     { id: 'A', type: 'agent', deps: [], branches: [] },
@@ -58,7 +71,7 @@ function sqlError(code: string, message: string): Error & { code: string } {
  * (so concurrent transactions cannot see each other's uncommitted rows), and
  * the two unique constraints guard runs and pipeline versions at commit time.
  */
-function makeService(db: Db) {
+function makeService(db: Db, plugins?: { registry?: any }) {
   const transactions: Array<{ versions: VersionRow[]; runs: RunRow[] }> = [];
   const connect = async () => {
     const staged = { versions: [] as VersionRow[], runs: [] as RunRow[] };
@@ -203,7 +216,15 @@ function makeService(db: Db) {
   };
   const audit = { record: vi.fn(async () => {}) };
 
-  const service = new RunService(pool as any, projects as any, audit as any);
+  const service = new RunService(
+    pool as any,
+    projects as any,
+    audit as any,
+    undefined,
+    undefined,
+    undefined,
+    plugins as any,
+  );
   return { service, audit, pool, transactions };
 }
 
@@ -335,5 +356,43 @@ describe('RunService.create pipeline versions', () => {
     expect(transactions[0].versions).toHaveLength(0);
     expect(db.versions).toHaveLength(0);
     expect(db.runs).toHaveLength(0);
+  });
+});
+
+describe('RunService.create tool preflight', () => {
+  it('rejects a run whose tool node binds an operation that is not installed', async () => {
+    const db = blankDb(toolGraph);
+    const { service } = makeService(db, {
+      registry: {
+        operation: () => {
+          throw new Error('未找到插件：test.tools');
+        },
+      },
+    });
+
+    await expect(service.create(account, 'p1')).rejects.toThrow(/插件不可用/);
+    expect(db.runs).toHaveLength(0);
+  });
+
+  it('rejects a run whose tool node input does not match the operation schema', async () => {
+    const db = blankDb(toolGraph);
+    const { service } = makeService(db, {
+      registry: {
+        operation: () => ({ operation: { inputSchema: { type: 'object', required: ['case'] } } }),
+      },
+    });
+
+    await expect(service.create(account, 'p1')).rejects.toThrow(/\$\.case 缺少必填字段/);
+    expect(db.runs).toHaveLength(0);
+  });
+
+  it('accepts a run whose tool node binds an installed operation', async () => {
+    const db = blankDb(toolGraph);
+    const { service } = makeService(db, { registry: { operation: () => ({}) } });
+
+    const run = await service.create(account, 'p1');
+
+    expect(run.status).toBe('running');
+    expect(run.state.nodes.T.status).toBe('ready');
   });
 });

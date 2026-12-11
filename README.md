@@ -46,6 +46,7 @@ AGENT_RUNTIME=container
 HARNESS_IMAGE=cowoker/harness-pi:1.9.0
 AGENT_CONCURRENCY_GLOBAL=4
 AGENT_CONCURRENCY_PROJECT=2
+TOOL_CONCURRENCY_GLOBAL=8
 # docker volume inspect infra_cowoker-data --format '{{ .Mountpoint }}'
 DATA_HOST_DIR=/var/lib/docker/volumes/infra_cowoker-data/_data
 ```
@@ -188,6 +189,7 @@ scripts         端到端冒烟、真实模式验收与恢复脚本（lib/ 为�
 - 重启恢复先停止旧 harness 容器，再把中断的智能体节点 `fail → retry` 重排
 - 取消：`run.cancel` 与 `POST /runs/:id/nodes/:nodeId/cancel`；运行时先 5 秒宽限（容器 SIGTERM → ACP `session/cancel`）再 kill，节点 `cancelled` 并写审计
 - 并发：全局默认 4、单项目默认 2（`AGENT_CONCURRENCY_GLOBAL` / `AGENT_CONCURRENCY_PROJECT`），就绪节点按 FIFO 排队，超限保持 `ready`
+- 工具节点：插件 operation 绑定与运行前校验（插件/版本、`inputSchema`）、同步完成或 `202 + jobId` 异步作业、退避轮询、超时/取消 `DELETE` 与审计、产物按 output 声明校验；外部作业全局默认 8（`TOOL_CONCURRENCY_GLOBAL`），超限保持 `ready`，API 重启后恢复轮询
 - 预检/认证失败立即 `failed` 且可读，标记为可重试，不会自动进入等待裁决
 - 项目级模型凭据：AES-256-GCM 加密、按项目 + provider、负责人/管理员维护、只写不读与审计；按角色卡模型解析、解密后写入每会话临时 `PI_CODING_AGENT_DIR`
 - 真实 pi `1.9.0` ACP harness：session brief（节点/角色卡/运行轮次/上游产物/输出声明/沙箱策略）、包装器与空挂载遮蔽项目 `.pi` 与上下文文件、可读的缺凭据/预检/harness 错误

@@ -26,6 +26,7 @@ import { AuditService } from './audit';
 import type { Account } from './auth';
 import { PG_POOL } from './db';
 import { nodeDirectory, projectDirectory, projectSharedDirectory } from './paths';
+import { validateToolNodeBinding } from './tool-nodes';
 
 export interface GraphNode {
   id: string;
@@ -90,6 +91,12 @@ export function validateGraph(input: unknown): Graph {
     for (const dep of deps) {
       if (!ids.has(dep)) throw new BadRequestException(`节点 ${node.id} 依赖不存在：${dep}`);
       if (dep === node.id) throw new BadRequestException(`节点 ${node.id} 不能依赖自己`);
+    }
+    if (node.type === 'tool') {
+      const problems = validateToolNodeBinding(node);
+      if (problems.length) {
+        throw new BadRequestException(`节点 ${node.id} 工具配置非法：${problems.join('；')}`);
+      }
     }
 
     if (node.type === 'branch') {

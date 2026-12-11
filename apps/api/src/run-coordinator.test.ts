@@ -140,3 +140,126 @@ describe('RunCoordinator recovery', () => {
     );
   });
 });
+
+function toolRun(status: 'ready' | 'waiting_external', nodeId: string) {
+  const graph = {
+    nodes: [{ id: nodeId, type: 'tool', deps: [], pluginId: 'test.tools', operationId: 'run' }],
+  };
+  let state = createRun({ runId: 'run-1', projectId: 'p1', pipeline: graph as any });
+  if (status === 'waiting_external') {
+    state = applyEvent(state, { id: 'start', type: 'node.start', nodeId });
+    state = applyEvent(state, {
+      id: 'external',
+      type: 'node.external',
+      nodeId,
+      jobId: 'job-1',
+    });
+  }
+  return {
+    id: 'run-1',
+    project_id: 'p1',
+    pipeline_version_id: 'version-1',
+    status: state.status,
+    version: 1,
+    state,
+    pipeline: graph,
+    created_by: 'account-1',
+    created_at: '2026-12-10T00:00:00.000Z',
+  };
+}
+
+function toolCoordinator(run: ReturnType<typeof toolRun>) {
+  const pool = {
+    query: vi.fn(async () => ({ rows: [{ id: 'run-1', state: run.state }] })),
+  };
+  const runs = {
+    appendSystem: vi.fn(async () => run.state),
+    load: vi.fn(async () => run),
+  };
+  const runtime: AgentRuntime = {
+    execute: vi.fn(async () => ({ ok: true as const })),
+    shutdown: vi.fn(async () => {}),
+  };
+  const audit = { record: vi.fn(async () => {}) };
+  const toolJobs = {
+    start: vi.fn(async () => ({ kind: 'completed' as const })),
+    cancel: vi.fn(async () => [] as string[]),
+    cancelRun: vi.fn(async () => [] as string[]),
+    resume: vi.fn(async () => {}),
+    shutdown: vi.fn(async () => {}),
+  };
+  const coordinator = new RunCoordinator(
+    pool as any,
+    runs as any,
+    runtime,
+    new Runner(),
+    audit as any,
+    toolJobs as any,
+  );
+  return { coordinator, runs, toolJobs, audit };
+}
+
+describe('RunCoordinator tool nodes', () => {
+  it('submits a ready tool node through the tool-job service', async () => {
+    const { coordinator, toolJobs } = toolCoordinator(toolRun('ready', 'T'));
+
+    await (coordinator as any).tick();
+
+    expect(toolJobs.start).toHaveBeenCalledWith(
+      expect.objectContaining({ id: 'run-1', projectId: 'p1' }),
+      'T',
+    );
+  });
+
+  it('leaves a tool node ready while the external-job limit is reached', async () => {
+    // Eight jobs already waiting fill the global external-job limit.
+    const graph = {
+      nodes: [
+        { id: 'T', type: 'tool', deps: [], pluginId: 'test.tools', operationId: 'run' },
+        ...Array.from({ length: 8 }, (_, index) => ({
+          id: `W${index}`,
+          type: 'tool',
+          deps: [],
+          pluginId: 'test.tools',
+          operationId: 'run',
+        })),
+      ],
+    };
+    const run = { ...toolRun('ready', 'T'), pipeline: graph, state: createRun({ runId: 'run-1', projectId: 'p1', pipeline: graph as any }) };
+    for (const index of [0, 1, 2, 3, 4, 5, 6, 7]) {
+      run.state = applyEvent(run.state, { id: `s${index}`, type: 'node.start', nodeId: `W${index}` });
+      run.state = applyEvent(run.state, { id: `e${index}`, type: 'node.external', nodeId: `W${index}`, jobId: `job-${index}` });
+    }
+    const { coordinator, toolJobs } = toolCoordinator(run);
+
+    await (coordinator as any).tick();
+
+    expect(toolJobs.start).not.toHaveBeenCalled();
+  });
+
+  it('cancels an interrupted tool node before requeueing it', async () => {
+    const run = toolRun('ready', 'T');
+    run.state = applyEvent(run.state, { id: 'start', type: 'node.start', nodeId: 'T' });
+    const { coordinator, runs, toolJobs } = toolCoordinator(run);
+
+    await (coordinator as any).recover();
+
+    expect(toolJobs.cancel).toHaveBeenCalledWith('run-1', 'T');
+    expect(runs.appendSystem).toHaveBeenCalledWith('run-1', {
+      type: 'node.fail',
+      nodeId: 'T',
+      error: 'orchestrator restarted while the tool node was running',
+    });
+    expect(runs.appendSystem).toHaveBeenCalledWith('run-1', { type: 'node.retry', nodeId: 'T' });
+  });
+
+  it('resumes accepted external jobs on startup', async () => {
+    const { coordinator, toolJobs } = toolCoordinator(toolRun('waiting_external', 'T'));
+
+    await (coordinator as any).recover();
+
+    expect(toolJobs.resume).toHaveBeenCalled();
+    // A pending job is not an interrupted submit: its node is left alone.
+    expect(toolJobs.cancel).not.toHaveBeenCalled();
+  });
+});

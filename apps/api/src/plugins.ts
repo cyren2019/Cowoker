@@ -1,5 +1,6 @@
 import { readFileSync, readdirSync } from 'node:fs';
 import path from 'node:path';
+import Ajv, { type ErrorObject } from 'ajv';
 import { parse as parseYaml } from 'yaml';
 
 export class PluginManifestError extends Error {}
@@ -54,8 +55,143 @@ export interface ResolvedOperation {
   operation: PluginOperation;
 }
 
-const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+/** Plugin and operation ids share one shape. */
+export const PLUGIN_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const MANIFEST_EXTENSIONS = new Set(['.yaml', '.yml', '.json']);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+/** A JSON Schema is an object or a boolean (§10.2). */
+function isSchema(value: unknown): value is boolean | Record<string, unknown> {
+  return typeof value === 'boolean' || isRecord(value);
+}
+
+function jsonTypeName(value: unknown): string {
+  if (value === null) return 'null';
+  if (Array.isArray(value)) return 'array';
+  if (typeof value === 'number') return Number.isInteger(value) ? 'integer' : 'number';
+  return typeof value;
+}
+
+function childPath(path: string, key: string): string {
+  return /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(key)
+    ? `${path}.${key}`
+    : `${path}[${JSON.stringify(key)}]`;
+}
+
+/** Walks a JSON-Schema instance path like `/a/0/b` back to a value. */
+function valueAtPath(value: unknown, instancePath: string): unknown {
+  if (!instancePath) return value;
+  return instancePath
+    .split('/')
+    .slice(1)
+    .map((segment) => segment.replace(/~1/g, '/').replace(/~0/g, '~'))
+    .reduce<unknown>((current, segment) => {
+      if (Array.isArray(current)) return current[Number(segment)];
+      if (isRecord(current)) return current[segment];
+      return undefined;
+    }, value);
+}
+
+function describePath(instancePath: string): string {
+  if (!instancePath) return '$';
+  return instancePath
+    .split('/')
+    .slice(1)
+    .map((segment) => segment.replace(/~1/g, '/').replace(/~0/g, '~'))
+    .reduce((path, segment) => childPath(path, segment), '$');
+}
+
+function describeAllowed(values: unknown[]): string {
+  return values
+    .map((item) => (typeof item === 'string' ? item : JSON.stringify(item) ?? String(item)))
+    .join('、');
+}
+
+/** Ajv errors in the operator-facing language the rest of the API uses. */
+function describeSchemaError(error: ErrorObject, value: unknown): string {
+  const path = describePath(error.instancePath);
+  const params = (error.params ?? {}) as Record<string, unknown>;
+  switch (error.keyword) {
+    case 'required':
+      return `${childPath(path, String(params.missingProperty))} 缺少必填字段`;
+    case 'type':
+      return `${path} 应为 ${String(params.type)}，实际是 ${jsonTypeName(valueAtPath(value, error.instancePath))}`;
+    case 'enum':
+      return `${path} 不在允许值中：${describeAllowed(
+        Array.isArray(params.allowedValues) ? params.allowedValues : [],
+      )}`;
+    case 'const':
+      return `${path} 必须等于 ${describeAllowed([params.allowedValue])}`;
+    case 'additionalProperties':
+      return `${childPath(path, String(params.additionalProperty))} 不是允许的字段`;
+    case 'minimum':
+      return `${path} 小于最小值 ${String(params.limit)}`;
+    case 'maximum':
+      return `${path} 大于最大值 ${String(params.limit)}`;
+    case 'exclusiveMinimum':
+      return `${path} 必须大于 ${String(params.limit)}`;
+    case 'exclusiveMaximum':
+      return `${path} 必须小于 ${String(params.limit)}`;
+    case 'multipleOf':
+      return `${path} 必须是 ${String(params.multipleOf)} 的倍数`;
+    case 'minLength':
+      return `${path} 长度小于 ${String(params.limit)}`;
+    case 'maxLength':
+      return `${path} 长度大于 ${String(params.limit)}`;
+    case 'minItems':
+      return `${path} 元素过少（至少 ${String(params.limit)}）`;
+    case 'maxItems':
+      return `${path} 元素过多（最多 ${String(params.limit)}）`;
+    case 'pattern':
+      return `${path} 不匹配模式 ${String(params.pattern)}`;
+    case 'anyOf':
+    case 'oneOf':
+      return `${path} 不满足 ${error.keyword} 的任一分支`;
+    case 'not':
+      return `${path} 命中了禁止的 schema`;
+    default:
+      return `${path} 不符合 ${error.keyword}`;
+  }
+}
+
+const schemaValidator = new Ajv({ allErrors: true, strict: false });
+const compiledSchemas = new WeakMap<object, ReturnType<typeof schemaValidator.compile>>();
+
+/**
+ * JSON Schema validation for plugin `inputSchema` / `outputSchema` (v1 spec
+ * §4.6). ajv implements the full keyword set (including integer-as-number and
+ * anyOf/oneOf/not); messages are rewritten into readable Chinese.
+ */
+export function validateJsonSchema(value: unknown, schema: unknown): string[] {
+  if (schema === undefined || schema === null || schema === true) return [];
+  if (schema === false) return ['$ 不允许任何值'];
+  if (!isRecord(schema)) return [];
+
+  let validate = compiledSchemas.get(schema);
+  try {
+    if (!validate) {
+      validate = schemaValidator.compile(schema);
+      compiledSchemas.set(schema, validate);
+    }
+  } catch (error) {
+    return [`inputSchema 非法：${error instanceof Error ? error.message : String(error)}`];
+  }
+
+  if (validate(value)) return [];
+  return (validate.errors ?? []).map((error) => describeSchemaError(error, value));
+}
+
+/** Input problems for one operation; an empty list means the input is valid. */
+export function validateOperationInput(
+  operation: PluginOperation,
+  input: unknown,
+): string[] {
+  return validateJsonSchema(input, operation.inputSchema);
+}
+
 
 function fail(message: string): never {
   throw new PluginManifestError(message);
@@ -138,7 +274,7 @@ function parseOperation(input: unknown, index: number): PluginOperation {
   if (!input || typeof input !== 'object') fail(`${where}非法`);
   const raw = input as Record<string, unknown>;
   const id = assertString(raw.id, `${where} 的 id`);
-  if (!ID_PATTERN.test(id)) fail(`${where} 的 id 非法：${id}`);
+  if (!PLUGIN_ID_PATTERN.test(id)) fail(`${where} 的 id 非法：${id}`);
 
   const artifacts: PluginArtifact[] = [];
   if (raw.artifacts !== undefined) {
@@ -200,7 +336,7 @@ function parseManifest(input: unknown, file: string): PluginManifest {
   }
   const raw = input as Record<string, unknown>;
   const id = assertString(raw.id, 'id');
-  if (!ID_PATTERN.test(id)) fail(`id 非法：${id}`);
+  if (!PLUGIN_ID_PATTERN.test(id)) fail(`id 非法：${id}`);
   const version = assertString(raw.version, 'version');
 
   if (!Array.isArray(raw.operations) || raw.operations.length === 0) {

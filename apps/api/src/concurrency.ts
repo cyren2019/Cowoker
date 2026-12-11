@@ -12,6 +12,14 @@ export interface AgentCandidate {
   order: number;
 }
 
+/** FIFO by first-ready order, then by key so ties are stable across ticks. */
+export function compareReadyOrder(
+  left: { key: string; order: number },
+  right: { key: string; order: number },
+): number {
+  return left.order - right.order || left.key.localeCompare(right.key);
+}
+
 export function agentConcurrencyLimits(env: NodeJS.ProcessEnv = process.env): ConcurrencyLimits {
   return {
     global: positiveInt(env.AGENT_CONCURRENCY_GLOBAL, 4),
@@ -35,9 +43,7 @@ export function planAgentStarts(
   const starts: string[] = [];
   let total = activeTotal;
 
-  const ordered = [...candidates].sort(
-    (left, right) => left.order - right.order || left.key.localeCompare(right.key),
-  );
+  const ordered = [...candidates].sort(compareReadyOrder);
 
   for (const candidate of ordered) {
     if (total >= limits.global) break;
@@ -51,7 +57,8 @@ export function planAgentStarts(
   return starts;
 }
 
-function positiveInt(value: string | undefined, fallback: number): number {
+/** A positive integer env setting, or the fallback when unset/invalid. */
+export function positiveInt(value: string | undefined, fallback: number): number {
   const parsed = Number(value);
   return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : fallback;
 }

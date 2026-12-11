@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { PluginManifestError, PluginRegistry } from './plugins';
+import { PluginManifestError, PluginRegistry, validateJsonSchema } from './plugins';
 
 const roots: string[] = [];
 
@@ -100,5 +100,128 @@ describe('PluginRegistry', () => {
     const bad = openfast.replace('path: results/', 'path: ../escape/');
 
     expect(() => PluginRegistry.load(pluginDir({ 'bad.yaml': bad }))).toThrow(/\.\./);
+  });
+});
+
+describe('validateJsonSchema', () => {
+  const caseSchema = {
+    type: 'object',
+    required: ['case', 'steps'],
+    properties: {
+      case: { type: 'string', minLength: 2, enum: ['DLC-1.1', 'DLC-1.3'] },
+      steps: { type: 'integer', minimum: 1, maximum: 60 },
+      note: { type: 'string' },
+      tags: { type: 'array', items: { type: 'string' }, maxItems: 3 },
+    },
+    additionalProperties: false,
+  };
+
+  it('accepts a value that matches the schema', () => {
+    expect(
+      validateJsonSchema({ case: 'DLC-1.1', steps: 10, tags: ['a'] }, caseSchema),
+    ).toEqual([]);
+  });
+
+  it('reports every violation with a readable path', () => {
+    const problems = validateJsonSchema(
+      { case: 'DLC-9', steps: 0, tags: ['a', 'b', 'c', 'd'], extra: true },
+      caseSchema,
+    );
+
+    expect(problems).toEqual(
+      expect.arrayContaining([
+        '$.case 不在允许值中：DLC-1.1、DLC-1.3',
+        '$.steps 小于最小值 1',
+        '$.tags 元素过多（最多 3）',
+        '$.extra 不是允许的字段',
+      ]),
+    );
+  });
+
+  it('reports missing required fields and wrong types', () => {
+    expect(validateJsonSchema({ steps: 'ten' }, caseSchema)).toEqual(
+      expect.arrayContaining([
+        '$.case 缺少必填字段',
+        '$.steps 应为 integer，实际是 string',
+      ]),
+    );
+    expect(validateJsonSchema(null, { type: 'object' })).toEqual([
+      '$ 应为 object，实际是 null',
+    ]);
+  });
+
+  it('treats a boolean as not a number', () => {
+    expect(validateJsonSchema({ case: 'x', steps: true }, caseSchema)).toEqual(
+      expect.arrayContaining(['$.steps 应为 integer，实际是 boolean']),
+    );
+  });
+
+  it('lets an integer satisfy a number assertion, but not the reverse', () => {
+    expect(validateJsonSchema({ n: 12 }, { type: 'object', properties: { n: { type: 'number' } } })).toEqual([]);
+    expect(validateJsonSchema({ n: 12.5 }, { type: 'object', properties: { n: { type: 'integer' } } })).toEqual([
+      '$.n 应为 integer，实际是 number',
+    ]);
+  });
+
+  it('applies combinators instead of ignoring them', () => {
+    const either = {
+      type: 'object',
+      properties: {
+        value: {
+          anyOf: [{ type: 'string', minLength: 3 }, { type: 'integer', minimum: 10 }],
+        },
+        forbidden: { not: { type: 'string' } },
+      },
+    };
+
+    expect(validateJsonSchema({ value: 11, forbidden: 1 }, either)).toEqual([]);
+    expect(validateJsonSchema({ value: 'ab' }, either)).toEqual(
+      expect.arrayContaining(['$.value 不满足 anyOf 的任一分支']),
+    );
+    expect(validateJsonSchema({ forbidden: 'x' }, either)).toEqual(
+      expect.arrayContaining(['$.forbidden 命中了禁止的 schema']),
+    );
+  });
+
+  it('agrees with ajv on the bundled fixtures', async () => {
+    const { default: Ajv } = await import('ajv');
+    const ajv = new Ajv({ allErrors: true, strict: false });
+    const fixtures: Array<[unknown, unknown]> = [
+      [{ case: 'DLC-1.1', steps: 10 }, caseSchema],
+      [{ case: 'DLC-9', steps: 0, extra: 1 }, caseSchema],
+      [null, { type: 'object' }],
+      ['abc', { type: 'string', maxLength: 2 }],
+      [{ nested: { kind: 'a' }, list: [1, 'two', 3] }, {
+        type: 'object',
+        properties: {
+          nested: {
+            type: 'object',
+            required: ['kind'],
+            properties: { kind: { type: 'string' } },
+          },
+          list: { type: 'array', items: { type: 'number' } },
+        },
+      }],
+      [12, { type: 'integer', multipleOf: 5 }],
+      [12, { type: 'integer', minimum: 20 }],
+      [12, { type: 'string' }],
+      [12, { type: 'number' }],
+      [12.5, { type: 'integer' }],
+      ['x', { anyOf: [{ type: 'string', minLength: 3 }, { type: 'number' }] }],
+      ['x', { not: { type: 'string' } }],
+      [['a', 2], { type: 'array', items: { type: 'string' } }],
+    ];
+
+    for (const [value, schema] of fixtures) {
+      const valid = ajv.validate(schema as object, value);
+      const ours = validateJsonSchema(value, schema);
+      expect(ours.length === 0, JSON.stringify({ value, schema, ours })).toBe(valid);
+    }
+  });
+
+  it('reports an unusable schema instead of silently accepting input', () => {
+    expect(validateJsonSchema({}, { type: 'no-such-type' })).toEqual([
+      expect.stringMatching(/inputSchema 非法/),
+    ]);
   });
 });

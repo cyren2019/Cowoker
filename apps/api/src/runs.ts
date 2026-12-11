@@ -47,6 +47,11 @@ import {
   planAgentStarts,
   type AgentCandidate,
 } from './concurrency';
+import {
+  planToolStarts,
+  toolConcurrencyLimits,
+  type ToolCandidate,
+} from './tool-concurrency';
 import { PG_POOL } from './db';
 import {
   applyEvent,
@@ -64,6 +69,8 @@ import {
   type Graph,
   type GraphNode,
 } from './projects';
+import { parseToolNodeConfig } from './tool-nodes';
+import { validateOperationInput } from './plugins';
 import { AGENT_RUNTIME, CONTAINER_RUNNER, WORKSPACE_CONTAINERS } from './runtime.tokens';
 import { RuntimeModule } from './runtime.module';
 import {
@@ -73,6 +80,21 @@ import {
   type SharedChanges,
 } from './shared';
 import type { WorkspaceContainers, WorkspaceStopReason } from './workspace-runtime';
+import {
+  ToolJobService,
+  PgExternalJobStore,
+  EXTERNAL_JOBS,
+  PLUGIN_SOURCES,
+  TOOL_JOBS,
+  type ExternalJobStore,
+  type PluginSources,
+  type ToolRun,
+  nodeOf,
+} from './tool-jobs';
+import { ToolExecutor } from './executors';
+import { ProjectCredentialsModule } from './credentials.module';
+import { ProjectCredentialsService } from './credentials';
+import { PluginsModule } from './plugins.module';
 
 interface RunRecord {
   id: string;
@@ -156,6 +178,97 @@ const CONTROL_EVENTS = new Set([
   'decision.addRound',
 ]);
 
+/** Cancellable by the owner: a tool node's ready/running/waiting external job. */
+const CANCELLABLE_NODE_TYPES = new Set(['agent', 'tool']);
+
+/**
+ * Optimistic-concurrency event application: idempotent by event id, retried on
+ * a lost version race, and rejected transitions surface as BadRequest.
+ */
+async function applyWithRetry(pool: Pool, runId: string, event: RunEvent): Promise<RunState> {
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    const client = await pool.connect();
+    try {
+      const { rows } = await client.query('select state, version from runs where id = $1', [runId]);
+      const run = rows[0];
+      if (!run) throw new NotFoundException('运行不存在');
+
+      const current = run.state as RunState;
+      if (current.appliedEvents.includes(event.id)) return current;
+
+      const next = applyEvent(current, event);
+      await client.query('begin');
+
+      const inserted = await client.query(
+        `insert into run_events (run_id, event_id, payload)
+         values ($1,$2,$3)
+         on conflict do nothing
+         returning seq`,
+        [runId, event.id, JSON.stringify(event)],
+      );
+      if (inserted.rowCount === 0) {
+        await client.query('rollback');
+        continue;
+      }
+
+      const updated = await client.query(
+        `update runs
+            set state = $1, status = $2, version = version + 1
+          where id = $3 and version = $4`,
+        [JSON.stringify(next), next.status, runId, Number(run.version)],
+      );
+      if (updated.rowCount === 0) {
+        await client.query('rollback');
+        continue;
+      }
+
+      await client.query('commit');
+      return next;
+    } catch (error) {
+      try { await client.query('rollback'); } catch {}
+      if (error instanceof EngineError) throw new BadRequestException(error.message);
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+  throw new Error(`too many retries for event ${event.id}`);
+}
+
+/**
+ * Applies one system event with optimistic concurrency and records it in the
+ * audit trail. Shared by the run service and the tool-job service, which both
+ * write node transitions outside an account's request.
+ */
+export async function appendSystemEvent(
+  pool: Pool,
+  audit: AuditService,
+  runId: string,
+  event: Partial<RunEvent> & { type: string },
+): Promise<RunState> {
+  const before = await loadRunState(pool, runId);
+  const payload = {
+    ...event,
+    id: typeof event.id === 'string' && event.id ? event.id : randomUUID(),
+  } as RunEvent;
+  const state = await applyWithRetry(pool, runId, payload);
+  audit
+    .record(null, 'run.event', runId, {
+      type: payload.type,
+      nodeId: payload.nodeId,
+      source: 'system',
+      before: payload.nodeId ? before?.nodes[payload.nodeId]?.status : before?.status,
+      after: payload.nodeId ? state.nodes[payload.nodeId]?.status : state.status,
+    })
+    .catch((error) => console.error('[audit] system event:', error));
+  return state;
+}
+
+async function loadRunState(pool: Pool, runId: string): Promise<RunState | null> {
+  const { rows } = await pool.query('select state from runs where id = $1', [runId]);
+  return rows[0]?.state ?? null;
+}
+
 @Injectable()
 export class RunService {
   constructor(
@@ -168,6 +281,8 @@ export class RunService {
     private readonly workspaces?: WorkspaceContainers,
     @Optional()
     private readonly shared?: SharedDirectoryService,
+    @Optional() @Inject(PLUGIN_SOURCES) private readonly plugins?: PluginSources,
+    @Optional() @Inject(TOOL_JOBS) private readonly toolJobs?: ToolJobService,
   ) {}
 
   async load(runId: string): Promise<RunRecord> {
@@ -235,6 +350,32 @@ export class RunService {
       if (missing.length) {
         throw new BadRequestException(`角色卡版本不存在：${missing.join('、')}`);
       }
+    }
+
+    // §4.6: every tool node must bind an operation that is installed, and the
+    // static input must already satisfy the operation's schema.
+    const toolProblems: string[] = [];
+    for (const node of graph.nodes.filter((item) => item.type === 'tool')) {
+      try {
+        const config = parseToolNodeConfig(node);
+        const binding = this.plugins?.registry?.operation(
+          config.pluginId,
+          config.operationId,
+          config.pluginVersion,
+        );
+        const problems =
+          binding?.operation ? validateOperationInput(binding.operation, config.inputs) : [];
+        if (problems.length) {
+          toolProblems.push(`节点 ${node.id} 输入不符合插件 schema：${problems.join('；')}`);
+        }
+      } catch (error) {
+        // Any registry failure means the binding is not usable; plugin manifest
+        // errors and binding errors are both reported per node.
+        toolProblems.push(`节点 ${node.id}：${errorMessage(error)}`);
+      }
+    }
+    if (toolProblems.length) {
+      throw new BadRequestException(`工具节点插件不可用：${toolProblems.join('；')}`);
     }
   }
 
@@ -457,7 +598,7 @@ export class RunService {
       id: typeof event.id === 'string' && event.id ? event.id : randomUUID(),
     } as RunEvent;
 
-    const state = await this.applyWithRetry(runId, payload);
+    const state = await applyWithRetry(this.pool, runId, payload);
     await this.audit.record(account, 'run.event', runId, {
       type: payload.type,
       nodeId: payload.nodeId,
@@ -466,6 +607,10 @@ export class RunService {
     });
     if (payload.type === 'run.cancel') {
       await this.cancelRuntime({ runId });
+      const jobIds = (await this.toolJobs?.cancelRun(runId)) ?? [];
+      if (jobIds.length) {
+        await recordAuditSafely(this.audit, 'tool.job.cancelled', runId, { jobIds }, 'run cancel');
+      }
       await this.stopProjectWorkspaces(run.project_id, 'run-cancelled');
     }
     return { state };
@@ -481,17 +626,25 @@ export class RunService {
     await this.projects.access(account, run.project_id, true);
 
     const graphNode = (run.pipeline.nodes as GraphNode[]).find((node) => node.id === nodeId);
-    if (!graphNode || graphNode.type !== 'agent') {
-      throw new BadRequestException('只能取消智能体节点');
+    if (!graphNode || !CANCELLABLE_NODE_TYPES.has(graphNode.type)) {
+      throw new BadRequestException('只能取消智能体或工具节点');
     }
 
     const before = run.state.nodes[nodeId]?.status;
     if (before === 'cancelled') return { state: run.state };
-    if (before !== 'running' && before !== 'ready') {
-      throw new BadRequestException('只有待执行或运行中的智能体节点可以取消');
+    const cancellable =
+      graphNode.type === 'tool'
+        ? ['running', 'ready', 'waiting_external']
+        : ['running', 'ready'];
+    if (!cancellable.includes(before)) {
+      throw new BadRequestException(
+        graphNode.type === 'tool'
+          ? '只有待执行、运行中或等待外部作业的工具节点可以取消'
+          : '只有待执行或运行中的智能体节点可以取消',
+      );
     }
 
-    const state = await this.applyWithRetry(runId, {
+    const state = await applyWithRetry(this.pool, runId, {
       id: randomUUID(),
       type: 'node.cancel',
       nodeId,
@@ -501,7 +654,14 @@ export class RunService {
       before,
       after: 'cancelled',
     });
-    await this.cancelRuntime({ runId, nodeId });
+    if (graphNode.type === 'tool') {
+      const jobIds = (await this.toolJobs?.cancel(runId, nodeId)) ?? [];
+      if (jobIds.length) {
+        await recordAuditSafely(this.audit, 'tool.job.cancelled', runId, { nodeId, jobIds }, 'node cancel');
+      }
+    } else {
+      await this.cancelRuntime({ runId, nodeId });
+    }
     return { state };
   }
 
@@ -564,7 +724,7 @@ export class RunService {
       ...event,
       id: typeof event.id === 'string' && event.id ? event.id : randomUUID(),
     } as RunEvent;
-    const state = await this.applyWithRetry(runId, payload);
+    const state = await applyWithRetry(this.pool, runId, payload);
     await this.audit
       .record(null, 'run.event', runId, {
         type: payload.type,
@@ -579,57 +739,6 @@ export class RunService {
     return state;
   }
 
-  private async applyWithRetry(runId: string, event: RunEvent): Promise<RunState> {
-    for (let attempt = 0; attempt < 8; attempt += 1) {
-      const client = await this.pool.connect();
-      try {
-        const { rows } = await client.query('select state, version from runs where id = $1', [
-          runId,
-        ]);
-        const run = rows[0];
-        if (!run) throw new NotFoundException('运行不存在');
-
-        const current = run.state as RunState;
-        if (current.appliedEvents.includes(event.id)) return current;
-
-        const next = applyEvent(current, event);
-        await client.query('begin');
-
-        const inserted = await client.query(
-          `insert into run_events (run_id, event_id, payload)
-           values ($1,$2,$3)
-           on conflict do nothing
-           returning seq`,
-          [runId, event.id, JSON.stringify(event)],
-        );
-        if (inserted.rowCount === 0) {
-          await client.query('rollback');
-          continue;
-        }
-
-        const updated = await client.query(
-          `update runs
-              set state = $1, status = $2, version = version + 1
-            where id = $3 and version = $4`,
-          [JSON.stringify(next), next.status, runId, Number(run.version)],
-        );
-        if (updated.rowCount === 0) {
-          await client.query('rollback');
-          continue;
-        }
-
-        await client.query('commit');
-        return next;
-      } catch (error) {
-        try { await client.query('rollback'); } catch {}
-        if (error instanceof EngineError) throw new BadRequestException(error.message);
-        throw error;
-      } finally {
-        client.release();
-      }
-    }
-    throw new Error(`too many retries for event ${event.id}`);
-  }
 
   async humanAction(
     account: Account,
@@ -658,7 +767,7 @@ export class RunService {
         throw new BadRequestException('节点当前不可开始');
       }
       try {
-        state = await this.applyWithRetry(runId, {
+        state = await applyWithRetry(this.pool, runId, {
           id: randomUUID(),
           type: 'node.start',
           nodeId,
@@ -720,7 +829,7 @@ export class RunService {
       }
 
       if (status === 'ready') {
-        state = await this.applyWithRetry(runId, {
+        state = await applyWithRetry(this.pool, runId, {
           id: randomUUID(),
           type: 'node.start',
           nodeId,
@@ -730,7 +839,7 @@ export class RunService {
         throw new BadRequestException('节点当前不可提交');
       }
       try {
-        state = await this.applyWithRetry(runId, {
+        state = await applyWithRetry(this.pool, runId, {
           id: randomUUID(),
           type: 'node.done',
           nodeId,
@@ -806,6 +915,7 @@ export class RunService {
     });
   }
 }
+
 
 @Controller()
 export class RunsController {
@@ -904,9 +1014,11 @@ export class RunsController {
 export class RunCoordinator implements OnApplicationBootstrap, OnModuleDestroy {
   private timer?: NodeJS.Timeout;
   private readonly inFlight = new Set<string>();
+  private readonly toolInFlight = new Set<string>();
   private readonly activeByProject = new Map<string, number>();
   private readonly readyOrder = new Map<string, number>();
   private readonly limits = agentConcurrencyLimits();
+  private readonly toolLimits = toolConcurrencyLimits();
   private nextOrder = 0;
   private readonly executor: AgentNodeExecutor;
 
@@ -916,6 +1028,9 @@ export class RunCoordinator implements OnApplicationBootstrap, OnModuleDestroy {
     @Inject(AGENT_RUNTIME) runtime: AgentRuntime,
     @Inject(CONTAINER_RUNNER) private readonly containerRunner: ContainerRunner,
     private readonly audit: AuditService,
+    @Optional()
+    @Inject(TOOL_JOBS)
+    private readonly toolJobs?: ToolJobService,
   ) {
     this.executor = new AgentNodeExecutor(
       runtime,
@@ -948,6 +1063,7 @@ export class RunCoordinator implements OnApplicationBootstrap, OnModuleDestroy {
 
   onModuleDestroy(): void {
     if (this.timer) clearInterval(this.timer);
+    this.toolJobs?.shutdown().catch((error) => console.error('[coordinator] tool jobs:', error));
   }
 
   private async recover(): Promise<void> {
@@ -1006,7 +1122,39 @@ export class RunCoordinator implements OnApplicationBootstrap, OnModuleDestroy {
           console.error('[coordinator] recover:', error);
         }
       }
+
+      // A tool node interrupted mid-submit may already have an accepted job;
+      // cancel it before retrying so no runner keeps working unseen.
+      for (const node of Object.values(state.nodes)) {
+        if (node.type !== 'tool' || node.status !== 'running') continue;
+        try {
+          const jobIds = (await this.toolJobs?.cancel(row.id, node.id)) ?? [];
+          if (jobIds.length) {
+            await recordAuditSafely(
+              this.audit,
+              'tool.job.cancelled',
+              `${row.id}/${node.id}`,
+              { jobIds, reason: 'orchestrator-restart' },
+              'coordinator',
+            );
+          }
+          await this.runs.appendSystem(row.id, {
+            type: 'node.fail',
+            nodeId: node.id,
+            error: 'orchestrator restarted while the tool node was running',
+          });
+          await this.runs.appendSystem(row.id, { type: 'node.retry', nodeId: node.id });
+          console.log(`[coordinator] requeued interrupted tool node ${node.id} of run ${row.id}`);
+        } catch (error) {
+          console.error('[coordinator] recover tool node:', error);
+        }
+      }
     }
+
+    // Accepted jobs recorded before the restart keep polling.
+    await this.toolJobs?.resume().catch((error) => {
+      console.error('[coordinator] resume tool jobs:', error);
+    });
   }
 
   private async tick(): Promise<void> {
@@ -1014,6 +1162,9 @@ export class RunCoordinator implements OnApplicationBootstrap, OnModuleDestroy {
       "select id from runs where status = 'running' order by created_at, id",
     );
     const candidates: AgentCandidate[] = [];
+    const toolCandidates: ToolCandidate[] = [];
+    let waitingExternal = 0;
+    const waitingKeys = new Set<string>();
     const work = new Map<
       string,
       { run: RunRecord; nodeId: string; nodeName: string }
@@ -1022,16 +1173,28 @@ export class RunCoordinator implements OnApplicationBootstrap, OnModuleDestroy {
     for (const row of rows) {
       const run = await this.runs.load(row.id);
       for (const node of Object.values(run.state.nodes)) {
-        if (node.status !== 'ready' || node.type !== 'agent') continue;
+        if (node.type === 'tool' && node.status === 'waiting_external') {
+          waitingExternal += 1;
+          waitingKeys.add(`${run.id}:${node.id}`);
+        }
+        if (node.status !== 'ready') continue;
+        if (node.type !== 'agent' && node.type !== 'tool') continue;
+        const isTool = node.type === 'tool';
         const key = `${run.id}:${node.id}`;
-        if (this.inFlight.has(key) || work.has(key)) continue;
+        if (work.has(key)) continue;
+        if (isTool ? this.toolInFlight.has(key) : this.inFlight.has(key)) continue;
 
         let order = this.readyOrder.get(key);
         if (order === undefined) {
           order = ++this.nextOrder;
           this.readyOrder.set(key, order);
         }
-        candidates.push({ key, projectId: run.project_id, order });
+        if (isTool) {
+          if (!this.toolJobs) continue;
+          toolCandidates.push({ key, order });
+        } else {
+          candidates.push({ key, projectId: run.project_id, order });
+        }
         const graphNode = (run.pipeline.nodes as GraphNode[]).find(
           (item) => item.id === node.id,
         );
@@ -1063,6 +1226,22 @@ export class RunCoordinator implements OnApplicationBootstrap, OnModuleDestroy {
           if (remaining > 0) this.activeByProject.set(projectId, remaining);
           else this.activeByProject.delete(projectId);
         });
+    }
+
+    // Tool nodes queue on the global external-job limit only (§5.3); over-limit
+    // nodes stay `ready`. A submit in flight reserves a slot so a burst cannot
+    // overshoot, but a node already counted as waiting is not counted twice.
+    const activeJobs =
+      waitingExternal + [...this.toolInFlight].filter((key) => !waitingKeys.has(key)).length;
+    for (const key of planToolStarts(toolCandidates, activeJobs, this.toolLimits)) {
+      const item = work.get(key);
+      if (!item || this.toolInFlight.has(key) || !this.toolJobs) continue;
+
+      this.toolInFlight.add(key);
+      this.toolJobs
+        .start(toolRunView(item.run), item.nodeId)
+        .catch((error) => console.error('[coordinator] tool submit:', error))
+        .finally(() => this.toolInFlight.delete(key));
     }
   }
 
@@ -1189,10 +1368,95 @@ export class RunCoordinator implements OnApplicationBootstrap, OnModuleDestroy {
   }
 }
 
+function toolRunView(run: RunRecord): ToolRun {
+  return {
+    id: run.id,
+    projectId: run.project_id,
+    pipeline: run.pipeline as unknown as ToolRun['pipeline'],
+    state: run.state,
+  };
+}
+
+/**
+ * Owns the tool-job service. It needs the run event sink and credential
+ * resolver but not `RunService` itself, so `RunService` can depend on it via
+ * the `TOOL_JOBS` provider without a constructor cycle.
+ */
+@Injectable()
+export class RunJobs {
+  readonly jobs: ToolJobService;
+
+  constructor(
+    @Inject(PG_POOL) pool: Pool,
+    @Inject(PLUGIN_SOURCES) sources: PluginSources,
+    credentials: ProjectCredentialsService,
+    audit: AuditService,
+    @Inject(EXTERNAL_JOBS) store: ExternalJobStore,
+    executor: ToolExecutor,
+  ) {
+    const loadRun = async (runId: string): Promise<ToolRun | null> => {
+      const { rows } = await pool.query('select * from runs where id = $1', [runId]);
+      return rows[0] ? toolRunView(rows[0] as RunRecord) : null;
+    };
+    this.jobs = new ToolJobService({
+      executor,
+      sources,
+      store,
+      loadRun,
+      sink: { appendSystem: (runId, event) => appendSystemEvent(pool, audit, runId, event) },
+      workspace: (run, nodeId) => nodeDirectory(run.projectId, nodeId),
+      audit: (action, target, detail) => audit.record(null, action, target, detail),
+      // A declared secret name defaults to the credential provider of the same
+      // name; node `secrets` maps a name to a different provider.
+      secrets: async (run, nodeId, names) => {
+        if (!run) return {};
+        let config;
+        try {
+          config = parseToolNodeConfig(nodeOf(run, nodeId));
+        } catch {
+          return {};
+        }
+        const resolved: Record<string, string> = {};
+        for (const name of names) {
+          try {
+            const credential = await credentials.resolve(run.projectId, config.secrets[name] ?? name);
+            if (credential) resolved[name] = credential.secret;
+          } catch {
+            // A missing or unreadable credential fails the node as retryable.
+          }
+        }
+        return resolved;
+      },
+    });
+  }
+}
+
 @Module({
-  imports: [ProjectsModule, RuntimeModule, SharedModule],
+  imports: [
+    ProjectsModule,
+    RuntimeModule,
+    SharedModule,
+    PluginsModule,
+    ProjectCredentialsModule,
+  ],
   controllers: [RunsController],
-  providers: [RunService, RunCoordinator],
+  providers: [
+    RunService,
+    RunJobs,
+    RunCoordinator,
+    ToolExecutor,
+    PgExternalJobStore,
+    {
+      provide: EXTERNAL_JOBS,
+      useFactory: (store: PgExternalJobStore): ExternalJobStore => store,
+      inject: [PgExternalJobStore],
+    },
+    {
+      provide: TOOL_JOBS,
+      useFactory: (jobs: RunJobs): ToolJobService => jobs.jobs,
+      inject: [RunJobs],
+    },
+  ],
   exports: [RunService],
 })
 export class RunsModule {}
