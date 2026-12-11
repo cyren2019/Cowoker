@@ -272,8 +272,11 @@ export class SharedDirectoryService {
   }
 
   private async roleFor(account: Account, projectId: string): Promise<SharedAccess> {
-    if (account.isAdmin) return 'admin';
-    return (await this.projects.role(account, projectId)) ?? 'member';
+    // An administrator who is also a project member acts with that project
+    // role (§2.2); only a non-member administrator stays read-only.
+    const role = await this.projects.role(account, projectId);
+    if (role) return role;
+    return account.isAdmin ? 'admin' : 'member';
   }
 
   async list(account: Account, projectId: string): Promise<{ files: SharedFileEntry[] }> {

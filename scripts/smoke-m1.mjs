@@ -50,9 +50,12 @@ async function main() {
   );
   const sharedWrite = await request('PUT', `/projects/${projectId}/shared/file`, {
     path: 'smoke.md',
-    content: 'admin cannot write\n',
+    content: 'project owner can write\n',
   });
-  check(sharedWrite.status === 403, '管理员对共享目录只读 (403)');
+  check(
+    sharedWrite.status === 200,
+    `项目负责人（管理员兼成员）可写共享目录 (${sharedWrite.status})`,
+  );
 
   const savedCredential = await request(
     'PUT',

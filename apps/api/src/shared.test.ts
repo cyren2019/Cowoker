@@ -134,11 +134,11 @@ describe('SharedDirectoryService', () => {
   const bob = member('bob');
   const admin: Account = { ...member('admin'), isAdmin: true };
 
-  function setup(options: { maxFiles?: number; role?: 'owner' | 'member' } = {}) {
+  function setup(options: { maxFiles?: number; role?: 'owner' | 'member' | null } = {}) {
     const dataDir = tempRoot();
     const projects = {
       access: vi.fn(async () => ({ id: 'p1', status: 'active' })),
-      role: vi.fn(async () => options.role ?? 'member'),
+      role: vi.fn(async () => (options.role === undefined ? 'member' : options.role)),
     };
     const audit = { record: vi.fn(async () => {}) };
     const service = new SharedDirectoryService(projects as any, audit as any, {
@@ -183,11 +183,18 @@ describe('SharedDirectoryService', () => {
     await expect(service.changes(alice, 'p1')).resolves.toMatchObject({ files: [] });
   });
 
-  it('keeps the shared directory read-only for administrators', async () => {
-    const { shared, service } = setup();
+  it('keeps the shared directory read-only for administrators who are not members', async () => {
+    const { shared, service } = setup({ role: null });
     mkdirSync(shared, { recursive: true });
 
     await expect(service.write(admin, 'p1', 'spec.md', 'x')).rejects.toThrow(/只读/);
+  });
+
+  it('lets an administrator who is also a project member write with their project role', async () => {
+    const { shared, service } = setup({ role: 'owner' });
+    mkdirSync(shared, { recursive: true });
+
+    await expect(service.write(admin, 'p1', 'spec.md', 'x')).resolves.toEqual({ ok: true });
   });
 
   it('rejects writer paths that escape the shared directory', async () => {

@@ -57,9 +57,11 @@ class FakePool {
   nodeType = 'human';
   run: any = runRecord();
   dir = '';
+  nodeMissing = false;
 
   async query(sql: string): Promise<{ rows: any[] }> {
     if (sql.includes('from project_nodes')) {
+      if (this.nodeMissing) return { rows: [] };
       return {
         rows: [
           { dir: this.dir, type: this.nodeType, name: this.nodeType === 'human' ? '人工节点' : '智能体节点' },
@@ -385,6 +387,21 @@ describe('WorkspaceService file permissions', () => {
       ok: true,
     });
     expect(readFileSync(path.join(pool.dir, 'notes', 'plan.md'), 'utf8')).toBe('done');
+  });
+
+  it('rejects writes after the node is submitted', async () => {
+    const { service } = setup({ run: runRecord('running', 'done') });
+
+    await expect(service.write(assignee, 'p1', 'h', 'notes/plan.md', 'late')).rejects.toThrow(
+      /节点未处于 running/,
+    );
+  });
+
+  it('resolves an active run node after the draft drops it', async () => {
+    const { service, pool } = setup();
+    pool.nodeMissing = true;
+
+    await expect(service.list(assignee, 'p1', 'h')).resolves.toEqual({ files: [] });
   });
 
   it('keeps agent node directories read-only', async () => {

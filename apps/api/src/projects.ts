@@ -153,9 +153,12 @@ export class ProjectService {
     return project;
   }
 
-  /** Project role (项目角色) of a member; null for non-members and admins. */
+  /**
+   * Project role (项目角色) of a member; null for non-members. Admins are only
+   * special when they are not members: an admin who also belongs to the
+   * project keeps their project role (§2.2).
+   */
   async role(account: Account, projectId: string): Promise<'owner' | 'member' | null> {
-    if (account.isAdmin) return null;
     const { rows } = await this.pool.query(
       'select role from project_members where project_id = $1 and account_id = $2',
       [projectId, account.id],
@@ -256,18 +259,32 @@ export class ProjectService {
     await this.access(account, projectId, true);
     const graph = validateGraph(body?.graph);
 
-    await this.pool.query('update projects set draft_graph = $2 where id = $1', [
-      projectId,
-      JSON.stringify(graph),
-    ]);
-    await this.pool.query('delete from project_nodes where project_id = $1', [projectId]);
-    for (const node of graph.nodes) {
-      const dir = nodeDirectory(projectId, node.id);
-      mkdirSync(dir, { recursive: true });
-      await this.pool.query(
-        'insert into project_nodes (project_id, node_id, type, name, dir) values ($1,$2,$3,$4,$5)',
-        [projectId, node.id, node.type, node.name ?? node.id, dir],
-      );
+    // The draft graph and its node rows replace each other atomically, so a
+    // concurrent workspace read never sees a half-replaced node set.
+    const client = await this.pool.connect();
+    try {
+      await client.query('begin');
+      await client.query('update projects set draft_graph = $2 where id = $1', [
+        projectId,
+        JSON.stringify(graph),
+      ]);
+      await client.query('delete from project_nodes where project_id = $1', [projectId]);
+      for (const node of graph.nodes) {
+        const dir = nodeDirectory(projectId, node.id);
+        mkdirSync(dir, { recursive: true });
+        await client.query(
+          'insert into project_nodes (project_id, node_id, type, name, dir) values ($1,$2,$3,$4,$5)',
+          [projectId, node.id, node.type, node.name ?? node.id, dir],
+        );
+      }
+      await client.query('commit');
+    } catch (error) {
+      try {
+        await client.query('rollback');
+      } catch {}
+      throw error;
+    } finally {
+      client.release();
     }
 
     await this.audit.record(account, 'pipeline.save', projectId, { nodes: graph.nodes.length });

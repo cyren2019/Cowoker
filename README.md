@@ -87,7 +87,7 @@ docker pull codercom/code-server:4.149.1
 每个项目创建时建立 `data/projects/{projectId}/shared/`。成员在工作区里读写，智能体节点只读挂载；平台另有文本入口（ADR-0007，保存后冲突检测，不做文件锁）：
 
 - `GET /api/projects/:projectId/shared/files`、`GET /api/projects/:projectId/shared/file?path=`
-- `PUT /api/projects/:projectId/shared/file`（`{ path, content }`）：项目成员（含负责人）可写并写审计；管理员只读；单文件上限 1 MiB。
+- `PUT /api/projects/:projectId/shared/file`（`{ path, content }`）：项目成员（含负责人）可写并写审计；管理员若不是项目成员则只读，若同时是成员则按项目角色执行（v1-spec §2.2）；单文件上限 1 MiB。
 - `GET /api/projects/:projectId/shared/changes`：返回“自你打开工作区后已变化”的文件。
 
 成员打开工作区时记录自己的**共享目录基线**（文件内容指纹；平台写入会同步推进写入者自己的基线，首次平台写入也会建立基线）。提交人工节点时，若共享目录相对基线有变化，`POST /api/runs/:id/nodes/:nodeId/submit` 返回 409 并在 `files` 中列出变化文件；客户端展示后带 `confirmSharedChanges: true` 重试即放行，并写 `shared.conflict.confirmed` 审计。扫描忽略 `.cowoker/`，文件数上限 2000、目录深度上限 8；扫描失败只写审计，不阻止提交。

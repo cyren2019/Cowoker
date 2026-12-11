@@ -103,12 +103,6 @@ export class WorkspaceService {
       throw new BadRequestException('项目或节点标识非法');
     }
     const project = await this.projects.access(account, projectId);
-    const { rows: nodeRows } = await this.pool.query(
-      'select dir, type from project_nodes where project_id = $1 and node_id = $2',
-      [projectId, nodeId],
-    );
-    const node = nodeRows[0] as NodeRecord | undefined;
-    if (!node) throw new NotFoundException('节点不存在');
 
     let role: ProjectRole = 'admin';
     if (!account.isAdmin) {
@@ -124,6 +118,22 @@ export class WorkspaceService {
     const run = (runRows[0] as RunRecord | undefined) ?? null;
     const graph: Graph = run?.pipeline ?? project.draft_graph ?? { nodes: [] };
     const graphNode = graph.nodes?.find((item) => item.id === nodeId);
+
+    const { rows: nodeRows } = await this.pool.query(
+      'select dir, type from project_nodes where project_id = $1 and node_id = $2',
+      [projectId, nodeId],
+    );
+    const activeRun = run?.status === 'running' || run?.status === 'paused'
+      || run?.status === 'awaiting_decision';
+    // Editing the draft mid-run replaces project_nodes. While a run is active,
+    // fall back to that run's snapshot so its nodes keep a resolvable
+    // directory (§4.1: mid-run draft edits only affect the next run).
+    const node = (nodeRows[0] as NodeRecord | undefined)
+      ?? (activeRun && graphNode
+        ? { dir: nodeDirectory(projectId, nodeId), type: graphNode.type }
+        : undefined);
+    if (!node) throw new NotFoundException('节点不存在');
+
     const assigneeId =
       typeof graphNode?.assigneeId === 'string' && graphNode.assigneeId
         ? graphNode.assigneeId
@@ -249,6 +259,10 @@ export class WorkspaceService {
     if (context.node.type !== 'human') {
       throw new ForbiddenException('智能体节点目录只读，产物由智能体写入');
     }
+    // Writes follow the workspace lifecycle: once the node leaves `running`
+    // (e.g. after submit) the directory is closed, so the artifact checks at
+    // completion cannot be bypassed afterwards.
+    this.requireRunning(context);
     if (context.assigneeId !== account.id) {
       throw new ForbiddenException('只有该节点的承担者可以编辑');
     }
