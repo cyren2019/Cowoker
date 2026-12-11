@@ -351,6 +351,16 @@ export class ProjectService {
         order by m.role desc, a.display_name`,
       [projectId],
     );
+    const grants = await this.pool.query(
+      'select account_id, card_id from role_grants where project_id = $1',
+      [projectId],
+    );
+    const cardsByMember = new Map<string, string[]>();
+    for (const grant of grants.rows) {
+      const cards = cardsByMember.get(grant.account_id) ?? [];
+      cards.push(grant.card_id);
+      cardsByMember.set(grant.account_id, cards);
+    }
     return {
       id: project.id,
       name: project.name,
@@ -364,6 +374,10 @@ export class ProjectService {
         role: row.role,
         username: row.username,
         displayName: row.display_name,
+        // Card ids let the takeover picker mark members who may be assigned a
+        // role-card-bound node (§5.7); an owner/admin still needs the server's
+        // grant check for the exact card version.
+        roleCardIds: cardsByMember.get(row.account_id) ?? [],
       })),
     };
   }

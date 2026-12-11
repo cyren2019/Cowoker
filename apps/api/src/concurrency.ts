@@ -62,3 +62,66 @@ export function positiveInt(value: string | undefined, fallback: number): number
   const parsed = Number(value);
   return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : fallback;
 }
+
+/** Which concurrency pool a ready node waits in, if it queues at all. */
+export type QueueKind = 'agent' | 'tool';
+
+/**
+ * Effective node type decides the pool: a takeover changes an agent node to
+ * `human` in run state and removes it from every queue. Agent-mode branch
+ * evaluation is a harness session and queues with agents (ticket #15).
+ */
+export function queueKind(
+  nodeType: string,
+  branchMode: 'formula' | 'agent',
+): QueueKind | null {
+  if (nodeType === 'tool') return 'tool';
+  if (nodeType === 'agent') return 'agent';
+  if (nodeType === 'branch' && branchMode === 'agent') return 'agent';
+  return null;
+}
+
+export interface QueueCandidate {
+  /** `${runId}:${nodeId}`, matching the coordinator's ready key. */
+  key: string;
+  kind: QueueKind;
+  /** FIFO order the coordinator assigned the first time it saw the node ready. */
+  order?: number;
+}
+
+export interface QueuePosition {
+  kind: QueueKind;
+  /** 1-based position among ready nodes of the same pool, across projects. */
+  position: number;
+  /** True until the next coordinator tick assigns the node a FIFO order. */
+  pending: boolean;
+}
+
+/**
+ * FIFO positions for the read-only queue display. Agent and tool pools number
+ * independently, and the order map is global, so the position is truthful even
+ * when other projects hold the global slots. A node the coordinator has not
+ * ordered yet sorts after known candidates.
+ */
+export function queuePositions(
+  candidates: QueueCandidate[],
+): Map<string, QueuePosition> {
+  const positions = new Map<string, QueuePosition>();
+  for (const kind of ['agent', 'tool'] as const) {
+    const ordered = candidates
+      .filter((candidate) => candidate.kind === kind)
+      .sort((left, right) => {
+        const leftOrder = left.order ?? Number.MAX_SAFE_INTEGER;
+        const rightOrder = right.order ?? Number.MAX_SAFE_INTEGER;
+        return leftOrder - rightOrder || left.key.localeCompare(right.key);
+      });
+    ordered.forEach((candidate, index) => {
+      positions.set(candidate.key, {
+        kind,
+        position: index + 1,
+        pending: candidate.order === undefined,
+      });
+    });
+  }
+  return positions;
+}

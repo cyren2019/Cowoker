@@ -2,6 +2,18 @@ import { useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { api, ApiError } from './api';
 import { PipelineCanvas } from './PipelineCanvas';
+import {
+  ReturnPackageView,
+  RunPanel,
+  RunRoundHistory,
+  type DecisionBody,
+} from './RunPanels';
+import {
+  effectiveAssignee,
+  effectiveNodeType,
+  nodeStatusLabel,
+  returnTargets,
+} from './runHelpers';
 import type {
   Account,
   CredentialSummary,
@@ -12,8 +24,10 @@ import type {
   NodeType,
   OutputSpec,
   Project,
+  ReturnPackage,
   RoleCard,
   Run,
+  RunQueueSnapshot,
   SharedChanges,
 } from './types';
 
@@ -47,9 +61,10 @@ async function submitWithSharedConfirmation(
   runId: string,
   nodeId: string,
   note: string,
+  returnRequest?: { to: string; reason: string },
 ): Promise<{ state: any }> {
   try {
-    return await api.submitNode(runId, nodeId, note);
+    return await api.submitNode(runId, nodeId, note, false, returnRequest);
   } catch (caught) {
     if (caught instanceof ApiError && caught.status === 409) {
       const files = Array.isArray(caught.body?.files)
@@ -59,7 +74,7 @@ async function submitWithSharedConfirmation(
         const confirmed = window.confirm(
           `共享目录自你打开后已变化：\n${files.join('\n')}\n\n确认后继续提交？`,
         );
-        if (confirmed) return api.submitNode(runId, nodeId, note, true);
+        if (confirmed) return api.submitNode(runId, nodeId, note, true, returnRequest);
       }
     }
     throw caught;
@@ -281,6 +296,8 @@ function ProjectPage({ account, projectId }: { account: Account; projectId: stri
   const [graph, setGraph] = useState<Graph>({ nodes: [] });
   const [cards, setCards] = useState<RoleCard[]>([]);
   const [run, setRun] = useState<Run | null>(null);
+  const [queue, setQueue] = useState<RunQueueSnapshot | null>(null);
+  const [roundsToken, setRoundsToken] = useState(0);
   const [selected, setSelected] = useState<string | null>(null);
   const [memberName, setMemberName] = useState('');
   const [credentials, setCredentials] = useState<CredentialSummary[]>([]);
@@ -307,6 +324,9 @@ function ProjectPage({ account, projectId }: { account: Account; projectId: stri
         if (runs[0]) {
           const latest = await api.run(runs[0].id);
           if (!cancelled) setRun(latest);
+          if (!cancelled && latest.status === 'running') {
+            await api.runQueue(latest.id).then(setQueue).catch(() => {});
+          }
         }
       } catch (caught: any) {
         if (!cancelled) setError(caught.message);
@@ -320,7 +340,17 @@ function ProjectPage({ account, projectId }: { account: Account; projectId: stri
   useEffect(() => {
     if (!run || !['running', 'paused', 'awaiting_decision'].includes(run.status)) return;
     const timer = setInterval(() => {
-      api.run(run.id).then(setRun).catch(() => {});
+      api
+        .run(run.id)
+        .then((next) => {
+          setRun(next);
+          if (next.status === 'running') {
+            return api.runQueue(next.id).then(setQueue).catch(() => {});
+          }
+          setQueue(null);
+          return undefined;
+        })
+        .catch(() => {});
     }, 2000);
     return () => clearInterval(timer);
   }, [run?.id, run?.status]);
@@ -423,6 +453,8 @@ function ProjectPage({ account, projectId }: { account: Account; projectId: stri
     try {
       const saved = await api.savePipeline(projectId, graph);
       setGraph(saved.graph);
+      setQueue(null);
+      setRoundsToken((token) => token + 1);
       setRun(await api.createRun(projectId));
     } catch (caught: any) {
       setError(caught.message);
@@ -431,11 +463,17 @@ function ProjectPage({ account, projectId }: { account: Account; projectId: stri
     }
   };
 
+  const applyRunState = (state: any): void => {
+    setRun((current) =>
+      current ? { ...current, state, status: state.status, round: state.round } : current,
+    );
+  };
+
   const startNode = async (nodeId: string): Promise<void> => {
     if (!run) return;
     try {
       const result = await api.startNode(run.id, nodeId);
-      setRun({ ...run, state: result.state, status: result.state.status });
+      applyRunState(result.state);
     } catch (caught: any) {
       setError(caught.message);
     }
@@ -447,9 +485,80 @@ function ProjectPage({ account, projectId }: { account: Account; projectId: stri
     if (note === null) return;
     try {
       const result = await submitWithSharedConfirmation(run.id, nodeId, note);
-      setRun({ ...run, state: result.state, status: result.state.status });
+      applyRunState(result.state);
+      setRoundsToken((token) => token + 1);
     } catch (caught: any) {
       setError(caught.message);
+    }
+  };
+
+  const controlRun = async (
+    type: 'run.pause' | 'run.resume' | 'run.cancel',
+  ): Promise<boolean> => {
+    if (!run) return false;
+    setBusy(true);
+    setError('');
+    setMessage('');
+    try {
+      const result = await api.runEvent(run.id, type);
+      applyRunState(result.state);
+      if (type === 'run.cancel') setQueue(null);
+      setMessage(
+        type === 'run.pause'
+          ? '已暂停运行'
+          : type === 'run.resume'
+            ? '已恢复运行'
+            : '已取消运行',
+      );
+      return true;
+    } catch (caught: any) {
+      setError(caught.message);
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const stopNode = async (nodeId: string): Promise<boolean> => {
+    if (!run) return false;
+    setBusy(true);
+    setError('');
+    setMessage('');
+    try {
+      const result = await api.cancelNode(run.id, nodeId);
+      applyRunState(result.state);
+      setMessage(`已停止节点 ${graph.nodes.find((node) => node.id === nodeId)?.name ?? nodeId}`);
+      return true;
+    } catch (caught: any) {
+      setError(caught.message);
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const decide = async (body: DecisionBody): Promise<boolean> => {
+    if (!run) return false;
+    setBusy(true);
+    setError('');
+    setMessage('');
+    try {
+      const result = await api.decide(run.id, body);
+      applyRunState(result.state);
+      setRoundsToken((token) => token + 1);
+      setMessage(
+        body.action === 'add-round'
+          ? '已增加一轮退回预算'
+          : body.action === 'takeover'
+            ? '已接管节点'
+            : '已终止运行',
+      );
+      return true;
+    } catch (caught: any) {
+      setError(caught.message);
+      return false;
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -564,12 +673,19 @@ function ProjectPage({ account, projectId }: { account: Account; projectId: stri
         <RunPanel
           run={run}
           graph={graph}
+          queue={queue}
           projectId={projectId}
           accountId={account.id}
+          canManage={isOwner}
+          members={project?.members ?? []}
+          cards={cards}
+          busy={busy}
           onStart={startRun}
           onStartNode={startNode}
           onSubmitNode={submitNode}
-          canRun={isOwner}
+          onControl={controlRun}
+          onCancelNode={stopNode}
+          onDecision={decide}
         />
         <div className="card">
           <div className="section-head"><h3>项目成员</h3></div>
@@ -593,6 +709,16 @@ function ProjectPage({ account, projectId }: { account: Account; projectId: stri
           )}
         </div>
       </div>
+
+      {run && (
+        <div style={{ marginTop: 14 }}>
+          <RunRoundHistory
+            runId={run.id}
+            graph={run.pipeline?.nodes?.length ? run.pipeline : graph}
+            refreshToken={`${run.round}:${roundsToken}`}
+          />
+        </div>
+      )}
 
       {isOwner && (
         <div className="card" style={{ marginTop: 14 }}>
@@ -1032,71 +1158,6 @@ function NodeInspector({
   );
 }
 
-function RunPanel({
-  run,
-  graph,
-  projectId,
-  accountId,
-  onStart,
-  onStartNode,
-  onSubmitNode,
-  canRun,
-}: {
-  run: Run | null;
-  graph: Graph;
-  projectId: string;
-  accountId: string;
-  onStart: () => void;
-  onStartNode: (nodeId: string) => void;
-  onSubmitNode: (nodeId: string) => void;
-  canRun: boolean;
-}) {
-  return (
-    <div className="card">
-      <div className="section-head">
-        <h3>运行</h3>
-        {run ? (
-          <span className={`badge status-${run.status}`}>
-            {run.status} · 第 {run.round} 轮
-          </span>
-        ) : (
-          <button className="primary" onClick={onStart} disabled={!canRun}>
-            运行流水线
-          </button>
-        )}
-      </div>
-      {!run && (
-        <p className="muted">保存后运行。智能体节点由协调器自动执行；人工节点等待承担者提交。</p>
-      )}
-      {run && (
-        <div className="run-list">
-          {Object.values(run.state.nodes).map((nodeState) => {
-            const graphNode = graph.nodes.find((node) => node.id === nodeState.id);
-            const isAssignee = graphNode?.assigneeId === accountId;
-            return (
-              <div className="run-row" key={nodeState.id}>
-                <span className={`dot status-${nodeState.status}`} />
-                <span className="run-name">{graphNode?.name ?? nodeState.id}</span>
-                <span className="badge">{nodeState.status}</span>
-                {nodeState.type === 'human' && isAssignee && nodeState.status === 'ready' && (
-                  <button onClick={() => onStartNode(nodeState.id)}>开始</button>
-                )}
-                {nodeState.type === 'human' && isAssignee && nodeState.status === 'running' && (
-                  <button onClick={() => onSubmitNode(nodeState.id)}>提交</button>
-                )}
-                <a href={`#/projects/${projectId}/nodes/${nodeState.id}`}>工作区</a>
-              </div>
-            );
-          })}
-        </div>
-      )}
-      {Boolean(run?.state.pendingReturn) && (
-        <p className="hint">退回超限，等待负责人裁决。</p>
-      )}
-    </div>
-  );
-}
-
 function WorkspacePage({
   account,
   projectId,
@@ -1116,6 +1177,12 @@ function WorkspacePage({
   const [opening, setOpening] = useState(false);
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
+  const [returnPackage, setReturnPackage] = useState<ReturnPackage | null>(null);
+  const [submitMode, setSubmitMode] = useState<'normal' | 'return'>('normal');
+  const [note, setNote] = useState('');
+  const [returnTo, setReturnTo] = useState('');
+  const [returnReason, setReturnReason] = useState('');
+  const [submitting, setSubmitting] = useState(false);
   const readToken = useRef(0);
 
   // The IDE connection is a WebSocket; HTTP auth requests stop after the
@@ -1149,7 +1216,18 @@ function WorkspacePage({
         setPipeline(pipelineResult.graph);
         if (runs[0]) {
           const latest = await api.run(runs[0].id);
-          if (!cancelled) setRun(latest);
+          if (cancelled) return;
+          setRun(latest);
+          if (latest.state.nodes[nodeId]) {
+            await api
+              .returnPackage(latest.id, nodeId)
+              .then((pkg) => {
+                if (!cancelled) setReturnPackage(pkg);
+              })
+              .catch(() => {
+                if (!cancelled) setReturnPackage(null);
+              });
+          }
         }
       } catch (caught: any) {
         if (!cancelled) setError(caught.message);
@@ -1192,11 +1270,15 @@ function WorkspacePage({
     }
   };
 
-  const graphNode = (run?.pipeline ?? pipeline)?.nodes.find((node) => node.id === nodeId);
+  const pipelineGraph = run?.pipeline ?? pipeline;
+  const graphNode = pipelineGraph?.nodes.find((node) => node.id === nodeId);
   const nodeState = run?.state.nodes[nodeId];
-  const isHumanNode = graphNode?.type === 'human';
-  const isAssignee = graphNode?.assigneeId === account.id;
-  const canAct = isAssignee;
+  const nodeType = effectiveNodeType(run, graphNode);
+  const isHumanNode = nodeType === 'human';
+  const isAssignee = effectiveAssignee(run, graphNode) === account.id;
+  const canAct = isHumanNode && isAssignee;
+  const targets = pipelineGraph ? returnTargets(pipelineGraph, nodeId) : [];
+  const takenOver = isHumanNode && graphNode?.type !== 'human';
 
   const start = async (): Promise<void> => {
     if (!run) return;
@@ -1232,14 +1314,40 @@ function WorkspacePage({
 
   const submit = async (): Promise<void> => {
     if (!run) return;
-    const note = window.prompt('提交说明（没有必需输出时必填）', '');
-    if (note === null) return;
+    if (submitMode === 'return') {
+      if (!returnTo) {
+        setError('请选择退回目标');
+        return;
+      }
+      if (!returnReason.trim()) {
+        setError('请填写退回理由');
+        return;
+      }
+    }
+    setSubmitting(true);
+    setError('');
+    setMessage('');
     try {
-      await submitWithSharedConfirmation(run.id, nodeId, note);
+      const result =
+        submitMode === 'return'
+          ? await submitWithSharedConfirmation(run.id, nodeId, note, {
+              to: returnTo,
+              reason: returnReason.trim(),
+            })
+          : await submitWithSharedConfirmation(run.id, nodeId, note);
       setIdeUrl('');
+      // A return starts a new round; the project page reloads the run and its
+      // round history, so always leave the workspace after a successful submit.
+      setRun((current) =>
+        current
+          ? { ...current, state: result.state, status: result.state.status, round: result.state.round }
+          : current,
+      );
       go(`#/projects/${projectId}`);
     } catch (caught: any) {
       setError(caught.message);
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -1273,49 +1381,133 @@ function WorkspacePage({
             <>
               <div className="section-head">
                 <strong>{selectedFile}</strong>
-                {isHumanNode && (
+                {canAct && (
                   <button className="primary" onClick={saveFile} disabled={!fileReady}>保存</button>
                 )}
               </div>
               <textarea
                 value={content}
                 onChange={(event) => setContent(event.target.value)}
-                readOnly={!isHumanNode}
+                readOnly={!canAct}
                 spellCheck={false}
               />
-              {!isHumanNode && <p className="hint">智能体节点目录只读，产物由智能体写入。</p>}
+              {!isHumanNode && (
+                <p className="hint">非人工节点目录只读，产物由协调器写入。</p>
+              )}
+              {isHumanNode && !canAct && (
+                <p className="hint">只有该节点的承担者可以编辑与提交；负责人/管理员只读查看。</p>
+              )}
             </>
           ) : (
             <p className="muted">选择左侧文件开始编辑。</p>
           )}
         </main>
         <aside className="card">
-          {graphNode?.type === 'human' ? (
+          <h3>
+            {nodeType === 'human'
+              ? '人工节点'
+              : nodeType === 'tool'
+                ? '工具节点'
+                : nodeType === 'branch'
+                  ? '判断节点'
+                  : '智能体节点'}
+          </h3>
+          <p className="muted">
+            状态：{nodeState ? nodeStatusLabel(nodeState.status) : '未运行'}
+            {nodeState ? ` · 第 ${nodeState.round} 轮` : ''}
+          </p>
+          {nodeState?.status === 'waiting_external' && (
+            <p className="hint">等待外部作业完成，平台会按退避策略自动轮询。</p>
+          )}
+          {takenOver && (
+            <p className="hint">该智能体节点已在本次运行中被接管为人工节点，草稿未改。</p>
+          )}
+          {isHumanNode ? (
             <>
-              <h3>人工节点</h3>
-              <p className="muted">状态：{nodeState?.status ?? '未运行'}</p>
-              {canAct && nodeState?.status === 'ready' && (
+              {nodeState?.status === 'ready' && canAct && (
                 <button className="primary" onClick={start}>开始处理</button>
               )}
-              {canAct && nodeState?.status === 'running' && (
+              {nodeState?.status === 'running' && canAct && (
                 <>
                   {!ideUrl && (
                     <button className="primary" onClick={openIde} disabled={opening}>
                       {opening ? '启动中…' : '打开工作区'}
                     </button>
                   )}
-                  <button className="primary" onClick={submit}>提交</button>
+                  <div className="submit-panel">
+                    <div className="actions">
+                      <button
+                        type="button"
+                        className={submitMode === 'normal' ? 'primary' : 'ghost'}
+                        onClick={() => setSubmitMode('normal')}
+                      >
+                        正常提交
+                      </button>
+                      <button
+                        type="button"
+                        className={submitMode === 'return' ? 'primary' : 'ghost'}
+                        onClick={() => setSubmitMode('return')}
+                        disabled={!targets.length}
+                      >
+                        退回
+                      </button>
+                    </div>
+                    {submitMode === 'normal' ? (
+                      <label>
+                        提交说明（没有必需输出时必填）
+                        <textarea value={note} onChange={(event) => setNote(event.target.value)} />
+                      </label>
+                    ) : (
+                      <>
+                        <label>
+                          退回目标
+                          <select
+                            value={returnTo}
+                            onChange={(event) => setReturnTo(event.target.value)}
+                          >
+                            <option value="">选择祖先节点</option>
+                            {targets.map((target) => (
+                              <option key={target.id} value={target.id}>
+                                {target.name ?? target.id}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                        <label>
+                          退回理由（必填）
+                          <textarea
+                            value={returnReason}
+                            onChange={(event) => setReturnReason(event.target.value)}
+                          />
+                        </label>
+                        <p className="hint">退回会重置目标及其后代，独立分支保持完成。</p>
+                      </>
+                    )}
+                    {!targets.length && submitMode === 'return' && (
+                      <p className="hint">该节点没有祖先节点，不能退回。</p>
+                    )}
+                    <button className="primary" onClick={submit} disabled={submitting}>
+                      {submitting ? '提交中…' : submitMode === 'return' ? '提交退回' : '提交'}
+                    </button>
+                  </div>
                 </>
               )}
-              {!canAct && <p className="hint">只有该节点的承担者可以开始、打开工作区或提交。</p>}
-              {!isAssignee && isHumanNode && (
+              {!canAct && (
+                <p className="hint">只有该节点的承担者可以开始、打开工作区或提交。</p>
+              )}
+              {isHumanNode && !isAssignee && (
                 <p className="hint">负责人/管理员可通过文件列表只读查看节点目录。</p>
               )}
             </>
           ) : (
             <>
-              <h3>智能体节点</h3>
-              <p className="muted">智能体由协调器执行，产出会出现在文件列表。</p>
+              <p className="muted">
+                {nodeType === 'tool'
+                  ? '工具节点由协调器提交并轮询外部作业。'
+                  : nodeType === 'branch'
+                    ? '判断节点由协调器求值并选择分支。'
+                    : '智能体由协调器执行，产出会出现在文件列表。'}
+              </p>
             </>
           )}
         </aside>
@@ -1329,9 +1521,15 @@ function WorkspacePage({
           <iframe className="workspace-ide" src={ideUrl} title="节点工作区" />
         </div>
       )}
+      {returnPackage && (
+        <div className="card" style={{ marginTop: 12 }}>
+          <ReturnPackageView pkg={returnPackage} graph={pipelineGraph ?? undefined} />
+        </div>
+      )}
       <SharedDirectoryPanel account={account} projectId={projectId} />
     </section>
   );
+
 }
 
 /** Project shared directory: members edit text here; admins get read-only. */

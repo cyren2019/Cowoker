@@ -51,7 +51,10 @@ import type { ContainerRunner } from './container-runner';
 import {
   agentConcurrencyLimits,
   planAgentStarts,
+  queueKind,
+  queuePositions,
   type AgentCandidate,
+  type QueueCandidate,
 } from './concurrency';
 import {
   planToolStarts,
@@ -1395,142 +1398,6 @@ export class RunService {
 }
 
 
-@Controller()
-export class RunsController {
-  constructor(private readonly runs: RunService) {}
-
-  @Get('projects/:projectId/runs')
-  list(
-    @Req() request: { account: Account },
-    @Param('projectId') projectId: string,
-  ): Promise<any[]> {
-    return this.runs.list(request.account, projectId);
-  }
-
-  @Post('projects/:projectId/runs')
-  create(
-    @Req() request: { account: Account },
-    @Param('projectId') projectId: string,
-  ): Promise<any> {
-    return this.runs.create(request.account, projectId);
-  }
-
-  @Get('runs/:id')
-  get(@Req() request: { account: Account }, @Param('id') id: string): Promise<any> {
-    return this.runs.get(request.account, id);
-  }
-
-  @Get('runs/:id/events')
-  events(@Req() request: { account: Account }, @Param('id') id: string): Promise<any[]> {
-    return this.runs.events(request.account, id);
-  }
-
-  @Get('runs/:id/usage')
-  usage(@Req() request: { account: Account }, @Param('id') id: string): Promise<any> {
-    return this.runs.usage(request.account, id);
-  }
-
-  @Get('runs/:id/nodes/:nodeId/usage')
-  nodeUsage(
-    @Req() request: { account: Account },
-    @Param('id') id: string,
-    @Param('nodeId') nodeId: string,
-  ): Promise<any> {
-    return this.runs.usage(request.account, id, nodeId);
-  }
-
-  @Get('runs/:id/nodes/:nodeId/transcript')
-  transcript(
-    @Req() request: { account: Account },
-    @Param('id') id: string,
-    @Param('nodeId') nodeId: string,
-  ): Promise<any> {
-    return this.runs.transcript(request.account, id, nodeId);
-  }
-
-  @Get('runs/:id/rounds')
-  rounds(@Req() request: { account: Account }, @Param('id') id: string): Promise<any[]> {
-    return this.runs.rounds(request.account, id);
-  }
-
-  @Get('runs/:id/nodes/:nodeId/rounds')
-  nodeRounds(
-    @Req() request: { account: Account },
-    @Param('id') id: string,
-    @Param('nodeId') nodeId: string,
-  ): Promise<any[]> {
-    return this.runs.nodeRounds(request.account, id, nodeId);
-  }
-
-  @Get('runs/:id/nodes/:nodeId/return-package')
-  returnPackage(
-    @Req() request: { account: Account },
-    @Param('id') id: string,
-    @Param('nodeId') nodeId: string,
-  ): Promise<any> {
-    return this.runs.returnPackage(request.account, id, nodeId);
-  }
-
-  @Post('runs/:id/events')
-  append(
-    @Req() request: { account: Account },
-    @Param('id') id: string,
-    @Body() body: Partial<RunEvent> & { type?: string },
-  ): Promise<{ state: RunState }> {
-    return this.runs.append(request.account, id, body);
-  }
-
-  @Post('runs/:id/decisions')
-  decide(
-    @Req() request: { account: Account },
-    @Param('id') id: string,
-    @Body()
-    body: {
-      action?: 'add-round' | 'takeover' | 'terminate';
-      nodeId?: string;
-      assigneeId?: string;
-      reason?: string;
-    },
-  ): Promise<{ state: RunState }> {
-    return this.runs.decide(request.account, id, body);
-  }
-
-  @Post('runs/:id/nodes/:nodeId/cancel')
-  cancelNode(
-    @Req() request: { account: Account },
-    @Param('id') id: string,
-    @Param('nodeId') nodeId: string,
-  ): Promise<{ state: RunState }> {
-    return this.runs.cancelNode(request.account, id, nodeId);
-  }
-
-  @Post('runs/:id/nodes/:nodeId/start')
-  start(
-    @Req() request: { account: Account },
-    @Param('id') id: string,
-    @Param('nodeId') nodeId: string,
-  ): Promise<{ state: RunState }> {
-    return this.runs.humanAction(request.account, id, nodeId, 'start');
-  }
-
-  @Post('runs/:id/nodes/:nodeId/submit')
-  submit(
-    @Req() request: { account: Account },
-    @Param('id') id: string,
-    @Param('nodeId') nodeId: string,
-    @Body() body: {
-      note?: string;
-      confirmSharedChanges?: boolean;
-      return?: { to?: string; reason?: string };
-    },
-  ): Promise<{ state: RunState }> {
-    return this.runs.humanAction(request.account, id, nodeId, 'submit', body?.note ?? '', {
-      confirmSharedChanges: body?.confirmSharedChanges === true,
-      return: body?.return,
-    });
-  }
-}
-
 @Injectable()
 export class RunCoordinator implements OnApplicationBootstrap, OnModuleDestroy {
   private timer?: NodeJS.Timeout;
@@ -1746,6 +1613,87 @@ export class RunCoordinator implements OnApplicationBootstrap, OnModuleDestroy {
     await this.toolJobs?.resume().catch((error) => {
       console.error('[coordinator] resume tool jobs:', error);
     });
+  }
+
+  /**
+   * Read-only queue view for the run page. Positions come from the same global
+   * FIFO order the scheduler uses, so a node waiting behind another project's
+   * session reports its true place. Nodes the next tick has not ordered yet are
+   * included with `pending: true`.
+   */
+  async queueSnapshot(
+    projectId: string,
+    runId: string,
+  ): Promise<{
+    agent: { global: number; project: number; activeGlobal: number; activeProject: number };
+    tool: { global: number; active: number };
+    nodes: Record<
+      string,
+      { kind: 'agent' | 'tool'; position: number; pending: boolean }
+    >;
+  }> {
+    const { rows } = await this.pool.query(
+      "select id, project_id, state, pipeline from runs where status = 'running' order by created_at, id",
+    );
+
+    const candidates: QueueCandidate[] = [];
+    const current = new Map<string, 'agent' | 'tool'>();
+    let waitingExternal = 0;
+    const waitingKeys = new Set<string>();
+
+    for (const row of rows) {
+      const state = (
+        typeof row.state === 'string' ? JSON.parse(row.state) : row.state
+      ) as RunState;
+      const pipeline = (
+        typeof row.pipeline === 'string' ? JSON.parse(row.pipeline) : row.pipeline
+      ) as Graph;
+      for (const node of Object.values(state.nodes ?? {})) {
+        const key = `${row.id}:${node.id}`;
+        if (node.status === 'waiting_external') {
+          waitingExternal += 1;
+          waitingKeys.add(key);
+        }
+        if (node.status !== 'ready') continue;
+        const graphNode = pipeline?.nodes?.find((item) => item.id === node.id);
+        const kind = queueKind(node.type, branchMode(graphNode));
+        if (!kind) continue;
+        candidates.push({ key, kind, order: this.readyOrder.get(key) });
+        if (row.id === runId) current.set(node.id, kind);
+      }
+    }
+
+    const positions = queuePositions(candidates);
+    const nodes: Record<
+      string,
+      { kind: 'agent' | 'tool'; position: number; pending: boolean }
+    > = {};
+    for (const [nodeId, kind] of current) {
+      const position = positions.get(`${runId}:${nodeId}`);
+      if (position) nodes[nodeId] = position;
+      else nodes[nodeId] = { kind, position: 0, pending: true };
+    }
+
+    const activeGlobal = [...this.activeByProject.values()].reduce(
+      (sum, count) => sum + count,
+      0,
+    );
+    // Mirrors the scheduler's tool-slot count: accepted jobs plus submits that
+    // are still in flight but not yet recorded as waiting.
+    const toolActive =
+      waitingExternal +
+      [...this.toolInFlight].filter((key) => !waitingKeys.has(key)).length;
+
+    return {
+      agent: {
+        global: this.limits.global,
+        project: this.limits.project,
+        activeGlobal,
+        activeProject: this.activeByProject.get(projectId) ?? 0,
+      },
+      tool: { global: this.toolLimits.global, active: toolActive },
+      nodes,
+    };
   }
 
   private async tick(): Promise<void> {
@@ -2198,6 +2146,162 @@ export class RunJobs {
         }
         return resolved;
       },
+    });
+  }
+}
+
+@Controller()
+export class RunsController {
+  constructor(
+    private readonly runs: RunService,
+    private readonly coordinator: RunCoordinator,
+  ) {}
+
+  @Get('runs/:id/queue')
+  async queue(
+    @Req() request: { account: Account },
+    @Param('id') id: string,
+  ): Promise<{
+    agent: { global: number; project: number; activeGlobal: number; activeProject: number };
+    tool: { global: number; active: number };
+    nodes: Record<
+      string,
+      { kind: 'agent' | 'tool'; position: number; pending: boolean }
+    >;
+  }> {
+    // `get` also enforces project access before any queue data leaks.
+    const run = await this.runs.get(request.account, id);
+    return this.coordinator.queueSnapshot(run.projectId, id);
+  }
+
+  @Get('projects/:projectId/runs')
+  list(
+    @Req() request: { account: Account },
+    @Param('projectId') projectId: string,
+  ): Promise<any[]> {
+    return this.runs.list(request.account, projectId);
+  }
+
+  @Post('projects/:projectId/runs')
+  create(
+    @Req() request: { account: Account },
+    @Param('projectId') projectId: string,
+  ): Promise<any> {
+    return this.runs.create(request.account, projectId);
+  }
+
+  @Get('runs/:id')
+  get(@Req() request: { account: Account }, @Param('id') id: string): Promise<any> {
+    return this.runs.get(request.account, id);
+  }
+
+  @Get('runs/:id/events')
+  events(@Req() request: { account: Account }, @Param('id') id: string): Promise<any[]> {
+    return this.runs.events(request.account, id);
+  }
+
+  @Get('runs/:id/usage')
+  usage(@Req() request: { account: Account }, @Param('id') id: string): Promise<any> {
+    return this.runs.usage(request.account, id);
+  }
+
+  @Get('runs/:id/nodes/:nodeId/usage')
+  nodeUsage(
+    @Req() request: { account: Account },
+    @Param('id') id: string,
+    @Param('nodeId') nodeId: string,
+  ): Promise<any> {
+    return this.runs.usage(request.account, id, nodeId);
+  }
+
+  @Get('runs/:id/nodes/:nodeId/transcript')
+  transcript(
+    @Req() request: { account: Account },
+    @Param('id') id: string,
+    @Param('nodeId') nodeId: string,
+  ): Promise<any> {
+    return this.runs.transcript(request.account, id, nodeId);
+  }
+
+  @Get('runs/:id/rounds')
+  rounds(@Req() request: { account: Account }, @Param('id') id: string): Promise<any[]> {
+    return this.runs.rounds(request.account, id);
+  }
+
+  @Get('runs/:id/nodes/:nodeId/rounds')
+  nodeRounds(
+    @Req() request: { account: Account },
+    @Param('id') id: string,
+    @Param('nodeId') nodeId: string,
+  ): Promise<any[]> {
+    return this.runs.nodeRounds(request.account, id, nodeId);
+  }
+
+  @Get('runs/:id/nodes/:nodeId/return-package')
+  returnPackage(
+    @Req() request: { account: Account },
+    @Param('id') id: string,
+    @Param('nodeId') nodeId: string,
+  ): Promise<any> {
+    return this.runs.returnPackage(request.account, id, nodeId);
+  }
+
+  @Post('runs/:id/events')
+  append(
+    @Req() request: { account: Account },
+    @Param('id') id: string,
+    @Body() body: Partial<RunEvent> & { type?: string },
+  ): Promise<{ state: RunState }> {
+    return this.runs.append(request.account, id, body);
+  }
+
+  @Post('runs/:id/decisions')
+  decide(
+    @Req() request: { account: Account },
+    @Param('id') id: string,
+    @Body()
+    body: {
+      action?: 'add-round' | 'takeover' | 'terminate';
+      nodeId?: string;
+      assigneeId?: string;
+      reason?: string;
+    },
+  ): Promise<{ state: RunState }> {
+    return this.runs.decide(request.account, id, body);
+  }
+
+  @Post('runs/:id/nodes/:nodeId/cancel')
+  cancelNode(
+    @Req() request: { account: Account },
+    @Param('id') id: string,
+    @Param('nodeId') nodeId: string,
+  ): Promise<{ state: RunState }> {
+    return this.runs.cancelNode(request.account, id, nodeId);
+  }
+
+  @Post('runs/:id/nodes/:nodeId/start')
+  start(
+    @Req() request: { account: Account },
+    @Param('id') id: string,
+    @Param('nodeId') nodeId: string,
+  ): Promise<{ state: RunState }> {
+    return this.runs.humanAction(request.account, id, nodeId, 'start');
+  }
+
+  @Post('runs/:id/nodes/:nodeId/submit')
+  submit(
+    @Req() request: { account: Account },
+    @Param('id') id: string,
+    @Param('nodeId') nodeId: string,
+    @Body() body: {
+      note?: string;
+      confirmSharedChanges?: boolean;
+      return?: { to?: string; reason?: string };
+    },
+  ): Promise<{ state: RunState }> {
+    return this.runs.humanAction(request.account, id, nodeId, 'submit', body?.note ?? '', {
+      confirmSharedChanges: body?.confirmSharedChanges === true,
+      return: body?.return,
     });
   }
 }
