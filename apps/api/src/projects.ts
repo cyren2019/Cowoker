@@ -1,13 +1,16 @@
 import {
   BadRequestException,
   Body,
+  ConflictException,
   Controller,
+  Delete,
   ForbiddenException,
   Get,
   Inject,
   Injectable,
   Module,
   NotFoundException,
+  Optional,
   Param,
   Patch,
   Post,
@@ -15,7 +18,7 @@ import {
   Req,
 } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, rmSync } from 'node:fs';
 import { Pool } from 'pg';
 import {
   ArtifactSpecError,
@@ -24,8 +27,12 @@ import {
 } from './artifacts';
 import { AuditService } from './audit';
 import type { Account } from './auth';
+import { BranchConfigError, parseBranchNodeConfig, type BranchMap } from './branch';
 import { PG_POOL } from './db';
+import { makeWritable } from './fs-permissions';
+import { NodeArchiveController, NodeArchiveService } from './node-archive';
 import { nodeDirectory, projectDirectory, projectSharedDirectory } from './paths';
+import { validateToolNodeBinding } from './tool-nodes';
 
 export interface GraphNode {
   id: string;
@@ -39,6 +46,23 @@ export interface GraphNode {
   deadline?: string | null;
   /** Node-level instance override of the role card's output declaration. */
   artifactSpecs?: OutputSpec[];
+  /** Per-node return budget; defaults to RETURN_BUDGET_LIMIT or 3 (#16). */
+  returnLimit?: number;
+  /** Branch node: `formula` is the default evaluation mode (ticket #15 adds agent). */
+  mode?: 'formula' | 'agent';
+  formula?: string;
+  /** Agent mode: instructions for the judging session. */
+  prompt?: string;
+  /** Agent mode: JSON Schema the returned judgment must satisfy. */
+  resultSchema?: unknown;
+  /** Agent mode: judging session deadline in seconds. */
+  timeoutSeconds?: number;
+  /** Agent mode: judging model in `provider/model` form. */
+  model?: string;
+  /** Branch verdict (`pass`/`fail`) → target node id. */
+  branchMap?: BranchMap;
+  /** Constants readable as `env.{key}` from a branch formula. */
+  env?: Record<string, unknown>;
   [key: string]: unknown;
 }
 
@@ -47,6 +71,12 @@ export interface Graph {
 }
 
 const NODE_TYPES = new Set(['agent', 'human', 'tool', 'branch']);
+
+/** Project ids are UUIDs; validation keeps a caller-supplied id inert. */
+const PROJECT_ID = /^[A-Za-z0-9_-]{1,64}$/;
+/** Archived projects are retained for 30 days before hard deletion (§9.2). */
+export const PROJECT_RETENTION_DAYS = 30;
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 export function validateGraph(input: unknown): Graph {
   const graph = input as Graph;
@@ -61,6 +91,14 @@ export function validateGraph(input: unknown): Graph {
     }
     if (ids.has(node.id)) throw new BadRequestException(`节点 id 重复：${node.id}`);
     if (!NODE_TYPES.has(node.type)) throw new BadRequestException(`未知节点类型：${node.type}`);
+    if (
+      node.returnLimit !== undefined &&
+      (typeof node.returnLimit !== 'number' ||
+        !Number.isInteger(node.returnLimit) ||
+        node.returnLimit < 1)
+    ) {
+      throw new BadRequestException(`节点 ${node.id} 的 returnLimit 必须是正整数`);
+    }
     ids.add(node.id);
   }
 
@@ -85,18 +123,44 @@ export function validateGraph(input: unknown): Graph {
     }
   }
 
+  // Normalize branch configs first: dependency checks below consult the
+  // derived targets. The mapping is the source of truth for out-edges (§4.5).
+  for (const node of graph.nodes) {
+    if (node.type !== 'branch') continue;
+    let branchMap: BranchMap;
+    try {
+      branchMap = parseBranchNodeConfig(node).branchMap;
+    } catch (error) {
+      if (error instanceof BranchConfigError) {
+        throw new BadRequestException(`判断节点 ${node.id} 配置非法：${error.message}`);
+      }
+      throw error;
+    }
+    node.branchMap = branchMap;
+    node.branches = [branchMap.pass, branchMap.fail];
+  }
+
   for (const node of graph.nodes) {
     const deps = node.deps ?? [];
     for (const dep of deps) {
       if (!ids.has(dep)) throw new BadRequestException(`节点 ${node.id} 依赖不存在：${dep}`);
       if (dep === node.id) throw new BadRequestException(`节点 ${node.id} 不能依赖自己`);
+      const depNode = graph.nodes.find((item) => item.id === dep)!;
+      if (depNode.type === 'branch' && !(depNode.branches ?? []).includes(node.id)) {
+        throw new BadRequestException(
+          `节点 ${node.id} 依赖判断节点 ${dep}，但没有映射为它的分支目标`,
+        );
+      }
+    }
+    if (node.type === 'tool') {
+      const problems = validateToolNodeBinding(node);
+      if (problems.length) {
+        throw new BadRequestException(`节点 ${node.id} 工具配置非法：${problems.join('；')}`);
+      }
     }
 
     if (node.type === 'branch') {
-      if (!node.branches || node.branches.length < 2) {
-        throw new BadRequestException(`判断节点 ${node.id} 至少需要两个分支`);
-      }
-      for (const target of node.branches) {
+      for (const target of node.branches ?? []) {
         const targetNode = graph.nodes.find((item) => item.id === target);
         if (!targetNode) throw new BadRequestException(`分支目标不存在：${target}`);
         if (!(targetNode.deps ?? []).includes(node.id) || (targetNode.deps ?? []).length !== 1) {
@@ -134,6 +198,7 @@ export class ProjectService {
   constructor(
     @Inject(PG_POOL) private readonly pool: Pool,
     private readonly audit: AuditService,
+    @Optional() private readonly archives?: NodeArchiveService,
   ) {}
 
   async access(account: Account, projectId: string, write = false): Promise<any> {
@@ -151,6 +216,19 @@ export class ProjectService {
       throw new ForbiddenException('需要项目负责人权限');
     }
     return project;
+  }
+
+  private async loadProject(projectId: string): Promise<any> {
+    const { rows } = await this.pool.query('select * from projects where id = $1', [projectId]);
+    if (!rows[0]) throw new NotFoundException('项目不存在');
+    return rows[0];
+  }
+
+  /** Archived projects are read-only; every mutating path checks this. */
+  private requireActive(project: any): void {
+    if (project?.status !== 'active') {
+      throw new ForbiddenException('项目已归档，只读');
+    }
   }
 
   /**
@@ -183,22 +261,84 @@ export class ProjectService {
     return rows;
   }
 
-  async create(account: Account, body: { name?: string; description?: string }): Promise<any> {
+  async create(
+    account: Account,
+    body: { name?: string; description?: string; sourceProjectId?: string },
+  ): Promise<any> {
     const name = (body?.name ?? '').trim();
     if (!name) throw new BadRequestException('项目名称不能为空');
 
+    const sourceProjectId = (body?.sourceProjectId ?? '').trim();
+    if (sourceProjectId && !PROJECT_ID.test(sourceProjectId)) {
+      throw new BadRequestException('源项目标识非法');
+    }
+
+    // Copying is a read of the source plus a write of a brand-new project, so
+    // any member who can read the source may copy it (§4.7).
+    let source: any = null;
+    let graph: Graph | null = null;
+    if (sourceProjectId) {
+      source = await this.access(account, sourceProjectId);
+      const draft = source.draft_graph;
+      graph = draft && Array.isArray(draft.nodes) ? draft : { nodes: [] };
+    }
+
     const id = randomUUID();
-    await this.pool.query(
-      'insert into projects (id, name, description, owner_id) values ($1,$2,$3,$4)',
-      [id, name, body?.description ?? '', account.id],
-    );
+    if (graph) {
+      await this.pool.query(
+        'insert into projects (id, name, description, owner_id, draft_graph) values ($1,$2,$3,$4,$5)',
+        [id, name, body?.description ?? '', account.id, JSON.stringify(graph)],
+      );
+    } else {
+      await this.pool.query(
+        'insert into projects (id, name, description, owner_id) values ($1,$2,$3,$4)',
+        [id, name, body?.description ?? '', account.id],
+      );
+    }
     await this.pool.query(
       'insert into project_members (project_id, account_id, role) values ($1,$2,$3)',
       [id, account.id, 'owner'],
     );
+
+    let grants = 0;
+    if (source) {
+      // §4.7: copy role grants but not runs, usage, audit, notifications,
+      // memories, credentials, or file contents. The grantor becomes the
+      // member performing the copy.
+      const copied = await this.pool.query(
+        `insert into role_grants (project_id, account_id, card_id, granted_by)
+         select $1, account_id, card_id, $3 from role_grants where project_id = $2
+         on conflict do nothing`,
+        [id, sourceProjectId, account.id],
+      );
+      grants = copied.rowCount ?? 0;
+      for (const node of graph?.nodes ?? []) {
+        await this.pool.query(
+          'insert into project_nodes (project_id, node_id, type, name, dir) values ($1,$2,$3,$4,$5)',
+          [id, node.id, node.type, node.name ?? node.id, nodeDirectory(id, node.id)],
+        );
+      }
+    }
+
+    // Directory skeleton only: the project root, the empty shared directory,
+    // and one private directory per copied node. Source shared *contents* are
+    // intentionally not copied (§4.7 "目录骨架").
     mkdirSync(projectDirectory(id), { recursive: true });
     mkdirSync(projectSharedDirectory(id), { recursive: true });
-    await this.audit.record(account, 'project.create', id, { name });
+    for (const node of graph?.nodes ?? []) {
+      mkdirSync(nodeDirectory(id, node.id), { recursive: true });
+    }
+    if (source) {
+      await this.audit.record(account, 'project.copy', id, {
+        sourceProjectId,
+        nodes: graph?.nodes.length ?? 0,
+        grants,
+      });
+    }
+    await this.audit.record(account, 'project.create', id, {
+      name,
+      ...(sourceProjectId ? { copiedFrom: sourceProjectId } : {}),
+    });
     return this.detail(account, id);
   }
 
@@ -212,18 +352,33 @@ export class ProjectService {
         order by m.role desc, a.display_name`,
       [projectId],
     );
+    const grants = await this.pool.query(
+      'select account_id, card_id from role_grants where project_id = $1',
+      [projectId],
+    );
+    const cardsByMember = new Map<string, string[]>();
+    for (const grant of grants.rows) {
+      const cards = cardsByMember.get(grant.account_id) ?? [];
+      cards.push(grant.card_id);
+      cardsByMember.set(grant.account_id, cards);
+    }
     return {
       id: project.id,
       name: project.name,
       description: project.description,
       ownerId: project.owner_id,
       status: project.status,
+      archivedAt: project.archived_at ?? null,
       createdAt: project.created_at,
       members: members.rows.map((row) => ({
         accountId: row.account_id,
         role: row.role,
         username: row.username,
         displayName: row.display_name,
+        // Card ids let the takeover picker mark members who may be assigned a
+        // role-card-bound node (§5.7); an owner/admin still needs the server's
+        // grant check for the exact card version.
+        roleCardIds: cardsByMember.get(row.account_id) ?? [],
       })),
     };
   }
@@ -233,7 +388,8 @@ export class ProjectService {
     projectId: string,
     body: { name?: string; description?: string },
   ): Promise<any> {
-    await this.access(account, projectId, true);
+    const project = await this.access(account, projectId, true);
+    this.requireActive(project);
     await this.pool.query(
       'update projects set name = coalesce($2::text, name), description = coalesce($3::text, description) where id = $1',
       [
@@ -256,11 +412,24 @@ export class ProjectService {
     projectId: string,
     body: { graph?: unknown },
   ): Promise<{ graph: Graph }> {
-    await this.access(account, projectId, true);
+    const project = await this.access(account, projectId, true);
+    this.requireActive(project);
+    const previous = (project.draft_graph ?? { nodes: [] }) as Graph;
     const graph = validateGraph(body?.graph);
 
+    // Nodes dropped from the draft release their runtime and move to the
+    // archive (§9.1). A node whose snapshot an active run still uses is only
+    // removed from the draft; its row and directory stay until that run ends.
+    const nextIds = new Set(graph.nodes.map((node) => node.id));
+    const removed = (previous.nodes ?? []).filter((node) => !nextIds.has(node.id));
+    const classification = this.archives
+      ? await this.archives.classifyRemoved(projectId, removed)
+      : { immediate: removed, pending: [] as GraphNode[] };
+    const immediateIds = classification.immediate.map((node) => node.id);
+
     // The draft graph and its node rows replace each other atomically, so a
-    // concurrent workspace read never sees a half-replaced node set.
+    // concurrent workspace read never sees a half-replaced node set. Rows of
+    // nodes still referenced by an active run are deliberately kept.
     const client = await this.pool.connect();
     try {
       await client.query('begin');
@@ -268,14 +437,41 @@ export class ProjectService {
         projectId,
         JSON.stringify(graph),
       ]);
-      await client.query('delete from project_nodes where project_id = $1', [projectId]);
+      if (immediateIds.length) {
+        await client.query(
+          'delete from project_nodes where project_id = $1 and node_id = any($2::text[])',
+          [projectId, immediateIds],
+        );
+      }
       for (const node of graph.nodes) {
         const dir = nodeDirectory(projectId, node.id);
         mkdirSync(dir, { recursive: true });
         await client.query(
-          'insert into project_nodes (project_id, node_id, type, name, dir) values ($1,$2,$3,$4,$5)',
+          `insert into project_nodes (project_id, node_id, type, name, dir)
+           values ($1,$2,$3,$4,$5)
+           on conflict (project_id, node_id) do update
+             set type = excluded.type, name = excluded.name, dir = excluded.dir`,
           [projectId, node.id, node.type, node.name ?? node.id, dir],
         );
+      }
+      if (this.archives) {
+        const pendingIds = new Set(classification.pending.map((node) => node.id));
+        for (const node of removed) {
+          await client.query(
+            `insert into pending_node_archives
+               (project_id, node_id, type, name, requested_by, reason)
+             values ($1,$2,$3,$4,$5,$6)
+             on conflict (project_id, node_id) do nothing`,
+            [
+              projectId,
+              node.id,
+              node.type,
+              node.name ?? node.id,
+              account.id,
+              pendingIds.has(node.id) ? 'active-run' : 'draft-delete',
+            ],
+          );
+        }
       }
       await client.query('commit');
     } catch (error) {
@@ -287,6 +483,13 @@ export class ProjectService {
       client.release();
     }
 
+    if (this.archives) {
+      // The row was already committed as pending; executing now means a crash
+      // before this point leaves the archive recoverable on the next flush.
+      await this.archives.executeImmediate(projectId, classification.immediate, account);
+      await this.archives.recordPending(projectId, classification.pending, account);
+    }
+
     await this.audit.record(account, 'pipeline.save', projectId, { nodes: graph.nodes.length });
     return { graph };
   }
@@ -296,7 +499,8 @@ export class ProjectService {
     projectId: string,
     body: { username?: string },
   ): Promise<any> {
-    await this.access(account, projectId, true);
+    const project = await this.access(account, projectId, true);
+    this.requireActive(project);
     const username = (body?.username ?? '').trim();
     if (!username) throw new BadRequestException('用户名不能为空');
 
@@ -314,6 +518,177 @@ export class ProjectService {
     await this.audit.record(account, 'project.member.add', projectId, { username });
     return this.detail(account, projectId);
   }
+
+  /** §9.2: the owner archives; any active run must be finished or cancelled first. */
+  async archive(account: Account, projectId: string): Promise<any> {
+    const project = await this.access(account, projectId, true);
+    if (project.status !== 'active') {
+      throw new BadRequestException('项目已归档');
+    }
+
+    const active = await this.pool.query(
+      "select id from runs where project_id = $1 and status in ('running','paused','awaiting_decision') order by created_at limit 1",
+      [projectId],
+    );
+    if (active.rows[0]) {
+      throw new ConflictException(
+        `项目存在活跃运行（${active.rows[0].id}），请先结束或取消后再归档`,
+      );
+    }
+
+    await this.pool.query(
+      "update projects set status = 'archived', archived_at = now() where id = $1",
+      [projectId],
+    );
+    await this.audit.record(account, 'project.archive', projectId, {
+      before: 'active',
+      after: 'archived',
+    });
+    return this.detail(account, projectId);
+  }
+
+  /** §9.2: only a system administrator restores an archived project. */
+  async restore(account: Account, projectId: string): Promise<any> {
+    if (!account.isAdmin) {
+      throw new ForbiddenException('只有系统管理员可以恢复项目');
+    }
+    const project = await this.loadProject(projectId);
+    if (project.status !== 'archived') {
+      throw new BadRequestException('项目未归档，无需恢复');
+    }
+    await this.pool.query(
+      "update projects set status = 'active', archived_at = null where id = $1",
+      [projectId],
+    );
+    await this.audit.record(account, 'project.restore', projectId, {
+      before: 'archived',
+      after: 'active',
+    });
+    return this.detail(account, projectId);
+  }
+
+  /**
+   * §9.2: hard delete is admin-only, requires an archived project, and waits
+   * out the 30-day retention. Runs are removed before pipeline versions
+   * because `runs.pipeline_version_id` has no cascading delete.
+   */
+  async remove(account: Account, projectId: string): Promise<{ ok: true }> {
+    if (!account.isAdmin) {
+      throw new ForbiddenException('只有系统管理员可以删除项目');
+    }
+    const project = await this.loadProject(projectId);
+    if (project.status !== 'archived') {
+      throw new BadRequestException('项目未归档，不能删除');
+    }
+    const archivedAt = project.archived_at ? new Date(project.archived_at).getTime() : NaN;
+    if (Number.isNaN(archivedAt)) {
+      throw new BadRequestException('项目缺少有效的归档时间，不能删除');
+    }
+    const remaining = PROJECT_RETENTION_DAYS * DAY_MS - (Date.now() - archivedAt);
+    if (remaining > 0) {
+      throw new BadRequestException(
+        `项目归档未满 ${PROJECT_RETENTION_DAYS} 天，还需 ${Math.ceil(remaining / DAY_MS)} 天才能删除`,
+      );
+    }
+
+    const client = await this.pool.connect();
+    try {
+      await client.query('begin');
+      await client.query('delete from runs where project_id = $1', [projectId]);
+      await client.query('delete from pipeline_versions where project_id = $1', [projectId]);
+      await client.query('delete from projects where id = $1', [projectId]);
+      await client.query('commit');
+    } catch (error) {
+      try {
+        await client.query('rollback');
+      } catch {}
+      throw error;
+    } finally {
+      client.release();
+    }
+
+    // Node archives inside the project may be read-only; restore write
+    // permission before the recursive delete.
+    makeWritable(projectDirectory(projectId));
+    rmSync(projectDirectory(projectId), { recursive: true, force: true });
+    await this.audit.record(account, 'project.delete', projectId, {
+      name: project.name,
+      archivedAt: project.archived_at,
+    });
+    return { ok: true };
+  }
+
+  /**
+   * §9.2: the owner may remove a member, but the member's unfinished human
+   * nodes (draft assignments and active-run snapshots) must be reassigned
+   * first. The owner themselves cannot be removed.
+   */
+  async removeMember(
+    account: Account,
+    projectId: string,
+    targetId: string,
+  ): Promise<any> {
+    const project = await this.access(account, projectId, true);
+    this.requireActive(project);
+
+    const { rows } = await this.pool.query(
+      'select role from project_members where project_id = $1 and account_id = $2',
+      [projectId, targetId],
+    );
+    const target = rows[0];
+    if (!target) throw new NotFoundException('成员不存在');
+    if (target.role === 'owner' || targetId === project.owner_id) {
+      throw new ForbiddenException('不能移除项目负责人');
+    }
+
+    const blocked = await this.unfinishedHumanNodes(project, targetId);
+    if (blocked.length) {
+      throw new ConflictException(
+        `成员名下有未完成的人工节点，请先转派：${blocked.join('、')}`,
+      );
+    }
+
+    await this.pool.query(
+      'delete from project_members where project_id = $1 and account_id = $2',
+      [projectId, targetId],
+    );
+    await this.audit.record(account, 'project.member.remove', projectId, {
+      accountId: targetId,
+      role: target.role,
+    });
+    return this.detail(account, projectId);
+  }
+
+  private async unfinishedHumanNodes(project: any, accountId: string): Promise<string[]> {
+    const unfinished = new Set<string>();
+    // A takeover or reassignment in an active run supersedes the draft
+    // assignment for that node; other draft assignments still count.
+    const superseded = new Set<string>();
+    const { rows } = await this.pool.query(
+      "select state, pipeline from runs where project_id = $1 and status in ('running','paused','awaiting_decision')",
+      [project.id],
+    );
+    for (const run of rows) {
+      for (const node of run.pipeline?.nodes ?? []) {
+        const nodeState = run.state?.nodes?.[node.id];
+        const type = nodeState?.type ?? node.type;
+        if (type !== 'human') continue;
+        const assignee = nodeState?.assignee ?? node.assigneeId;
+        if (assignee !== accountId) {
+          superseded.add(node.id);
+          continue;
+        }
+        const status = nodeState?.status;
+        if (status === 'done' || status === 'skipped' || status === 'cancelled') continue;
+        unfinished.add(node.id);
+      }
+    }
+    for (const node of project.draft_graph?.nodes ?? []) {
+      if (superseded.has(node.id)) continue;
+      if (node.type === 'human' && node.assigneeId === accountId) unfinished.add(node.id);
+    }
+    return [...unfinished].sort((a, b) => a.localeCompare(b));
+  }
 }
 
 @Controller('projects')
@@ -328,7 +703,7 @@ export class ProjectsController {
   @Post()
   create(
     @Req() request: { account: Account },
-    @Body() body: { name?: string; description?: string },
+    @Body() body: { name?: string; description?: string; sourceProjectId?: string },
   ): Promise<any> {
     return this.projects.create(request.account, body);
   }
@@ -384,11 +759,44 @@ export class ProjectsController {
   ): Promise<any> {
     return this.projects.addMember(request.account, id, body);
   }
+
+  @Delete(':id/members/:accountId')
+  removeMember(
+    @Req() request: { account: Account },
+    @Param('id') id: string,
+    @Param('accountId') accountId: string,
+  ): Promise<any> {
+    return this.projects.removeMember(request.account, id, accountId);
+  }
+
+  @Post(':id/archive')
+  archive(
+    @Req() request: { account: Account },
+    @Param('id') id: string,
+  ): Promise<any> {
+    return this.projects.archive(request.account, id);
+  }
+
+  @Post(':id/restore')
+  restore(
+    @Req() request: { account: Account },
+    @Param('id') id: string,
+  ): Promise<any> {
+    return this.projects.restore(request.account, id);
+  }
+
+  @Delete(':id')
+  remove(
+    @Req() request: { account: Account },
+    @Param('id') id: string,
+  ): Promise<{ ok: true }> {
+    return this.projects.remove(request.account, id);
+  }
 }
 
 @Module({
-  controllers: [ProjectsController],
-  providers: [ProjectService],
-  exports: [ProjectService],
+  controllers: [ProjectsController, NodeArchiveController],
+  providers: [ProjectService, NodeArchiveService],
+  exports: [ProjectService, NodeArchiveService],
 })
 export class ProjectsModule {}

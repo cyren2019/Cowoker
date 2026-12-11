@@ -9,17 +9,9 @@
 //
 // Required: DATABASE_URL, MEMBER_PASSWORD
 // Usage: DATABASE_URL=... MEMBER_PASSWORD=... node scripts/create-member.mjs <username> [--reset]
-import { randomUUID, randomBytes, scrypt } from 'node:crypto';
-import { promisify } from 'node:util';
+import { randomUUID } from 'node:crypto';
 import pg from 'pg';
-
-const scryptAsync = promisify(scrypt);
-
-async function hashPassword(password) {
-  const salt = randomBytes(16).toString('hex');
-  const derived = await scryptAsync(password, salt, 64);
-  return `scrypt$${salt}$${Buffer.from(derived).toString('hex')}`;
-}
+import { hashPassword } from './lib/password.mjs';
 
 async function main() {
   const args = process.argv.slice(2).filter((item) => item !== '--reset');

@@ -20,9 +20,13 @@ export const WORKSPACE_CONTAINER_PORT = 8080;
 /** Why a workspace container was stopped; written to audit records. */
 export type WorkspaceStopReason =
   | 'submitted'
+  | 'returned'
+  | 'taken-over'
+  | 'reassigned'
   | 'idle'
   | 'node-not-running'
   | 'run-cancelled'
+  | 'node-archived'
   | 'closed'
   | 'shutdown';
 

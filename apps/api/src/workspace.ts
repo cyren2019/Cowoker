@@ -44,6 +44,8 @@ import type {
 import { WorkspaceCapacityError } from './workspace-runtime';
 
 const MAX_FILE_BYTES = 1024 * 1024;
+/** Platform metadata directories never accept user writes (§9.1). */
+const PLATFORM_DIRECTORIES = new Set(['.rounds', '.cowoker', '.pi']);
 /** Project ids are UUIDs and node ids are `[A-Za-z0-9_-]`; both fit this shape. */
 const WORKSPACE_ID = /^[A-Za-z0-9_-]{1,64}$/;
 
@@ -104,6 +106,14 @@ export class WorkspaceService {
     }
     const project = await this.projects.access(account, projectId);
 
+    // An archived node is read-only history (§9.1): the normal node file API
+    // must not resolve it, even for an admin. Admins use the archive API.
+    const archived = await this.pool.query(
+      'select 1 from archived_nodes where project_id = $1 and node_id = $2',
+      [projectId, nodeId],
+    );
+    if (archived.rows[0]) throw new NotFoundException('节点不存在');
+
     let role: ProjectRole = 'admin';
     if (!account.isAdmin) {
       role = (await this.projects.role(account, projectId)) ?? 'member';
@@ -128,16 +138,24 @@ export class WorkspaceService {
     // Editing the draft mid-run replaces project_nodes. While a run is active,
     // fall back to that run's snapshot so its nodes keep a resolvable
     // directory (§4.1: mid-run draft edits only affect the next run).
-    const node = (nodeRows[0] as NodeRecord | undefined)
+    const baseNode = (nodeRows[0] as NodeRecord | undefined)
       ?? (activeRun && graphNode
         ? { dir: nodeDirectory(projectId, nodeId), type: graphNode.type }
         : undefined);
-    if (!node) throw new NotFoundException('节点不存在');
+    if (!baseNode) throw new NotFoundException('节点不存在');
 
+    const nodeState = run?.state?.nodes?.[nodeId] ?? null;
+    // §5.7: a takeover replaces the type and assignee for this run only, so the
+    // state node wins over both the draft row and the immutable graph snapshot.
+    const node: NodeRecord = {
+      dir: baseNode.dir,
+      type: nodeState?.type ?? graphNode?.type ?? baseNode.type,
+    };
     const assigneeId =
-      typeof graphNode?.assigneeId === 'string' && graphNode.assigneeId
+      nodeState?.assignee ??
+      (typeof graphNode?.assigneeId === 'string' && graphNode.assigneeId
         ? graphNode.assigneeId
-        : null;
+        : null);
 
     return {
       project,
@@ -147,7 +165,7 @@ export class WorkspaceService {
       assigneeId,
       run,
       graph,
-      nodeState: run?.state?.nodes?.[nodeId] ?? null,
+      nodeState,
     };
   }
 
@@ -254,6 +272,14 @@ export class WorkspaceService {
     if (typeof content !== 'string') throw new BadRequestException('文件内容必须是文本');
     if (Buffer.byteLength(content, 'utf8') > MAX_FILE_BYTES) {
       throw new BadRequestException('文件过大');
+    }
+    // Both `/` and `\` are path separators on the API host; reject platform
+    // metadata anywhere in the path, not just at its root.
+    const segment = String(relativePath)
+      .split(/[\\/]+/)
+      .find((part) => PLATFORM_DIRECTORIES.has(part.toLowerCase()));
+    if (segment) {
+      throw new BadRequestException(`不能写入平台目录：${segment}`);
     }
     const context = await this.context(account, projectId, nodeId);
     if (context.node.type !== 'human') {

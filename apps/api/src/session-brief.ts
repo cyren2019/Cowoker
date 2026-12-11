@@ -32,6 +32,39 @@ export interface BriefRoleCard {
   outputs: string;
 }
 
+/** Agent-mode branch contract: the schema and the file the judgment lands in. */
+export interface BriefDecision {
+  /** Path as seen inside the harness container. */
+  resultFile: string;
+  resultSchema: unknown;
+  passBranch: string;
+  failBranch: string;
+}
+
+/** Previous-round deliverable recorded in a return package. */
+export interface BriefReturnArtifact {
+  path: string;
+  size: number;
+  sha256: string;
+}
+
+export interface BriefReturnMemory {
+  path: string;
+  size: number;
+  content: string;
+}
+
+/** Injected into every agent session reset by the return. */
+export interface BriefReturnPackage {
+  round: number;
+  finishedRound: number;
+  from: string;
+  to: string;
+  reason: string;
+  artifacts: BriefReturnArtifact[];
+  memory: BriefReturnMemory[];
+}
+
 export interface SessionSandbox {
   network: 'enabled' | 'disabled';
   writable: string[];
@@ -55,6 +88,10 @@ export interface SessionBrief {
   outputs: string | null;
   artifactSpecs: OutputSpec[];
   sandbox: SessionSandbox;
+  /** Present for an agent-evaluated branch node. */
+  decision: BriefDecision | null;
+  /** Present when this session was reset by a return for this round. */
+  returnPackage: BriefReturnPackage | null;
   task: string;
 }
 
@@ -131,6 +168,8 @@ export interface BuildSessionBriefInput {
   upstream: BriefUpstreamInput[];
   outputs: string | null;
   artifactSpecs: OutputSpec[];
+  decision?: BriefDecision | null;
+  returnPackage?: BriefReturnPackage | null;
   task: string | null;
 }
 
@@ -154,6 +193,8 @@ export function buildSessionBrief(input: BuildSessionBriefInput): SessionBrief {
     upstream,
     outputs: input.outputs?.trim() || null,
     artifactSpecs: input.artifactSpecs,
+    decision: input.decision ?? null,
+    returnPackage: input.returnPackage ?? null,
     sandbox: {
       network: 'enabled',
       writable: [HARNESS_WORK_DIR],
@@ -201,6 +242,47 @@ export function renderSessionBriefPrompt(brief: SessionBrief): string {
     lines.push('上游产物：无');
   }
   lines.push('');
+
+  if (brief.returnPackage) {
+    lines.push('## 退回包');
+    lines.push(
+      `- 退回：${brief.returnPackage.from} → ${brief.returnPackage.to}（上一轮：第 ${brief.returnPackage.finishedRound} 轮）。`,
+    );
+    lines.push(`- 退回说明：${brief.returnPackage.reason || '未填写'}`);
+    lines.push(
+      `- 上一轮产物已归档到 .rounds/${brief.returnPackage.finishedRound}/，清单：`,
+    );
+    const previous = brief.returnPackage.artifacts.map(
+      (artifact) =>
+        `  - ${artifact.path}（${artifact.size} 字节，sha256：${artifact.sha256}）`,
+    );
+    lines.push(...(previous.length ? previous : ['  - 无']));
+    lines.push('- 目标节点记忆：');
+    const memory = brief.returnPackage.memory.map(
+      (item) => `  - ${item.path}：${item.content.trim() || '（空文件）'}`,
+    );
+    lines.push(...(memory.length ? memory : ['  - 无']));
+    lines.push('');
+  }
+
+  if (brief.decision) {
+    lines.push('## 判断输出');
+    lines.push(
+      `- 把结构化判断写成 JSON 对象，写入 ${brief.decision.resultFile}（必须写出）。`,
+    );
+    lines.push(
+      `- pass 分支：${brief.decision.passBranch}（pass=true）；fail 分支：${brief.decision.failBranch}（pass=false）。`,
+    );
+    lines.push(
+      '- 判断必须包含布尔值 pass、非空理由 reason 与分支 branch；branch 必须等于 pass 映射的目标。',
+    );
+    lines.push('- 结果必须满足以下 JSON Schema：');
+    lines.push('```json');
+    lines.push(JSON.stringify(brief.decision.resultSchema, null, 2));
+    lines.push('```');
+    lines.push('- 未写结果、结果不合 schema 或超时都会让节点失败，不会走默认分支。');
+    lines.push('');
+  }
 
   lines.push('## 输出声明');
   lines.push(`- 输出说明：${brief.outputs ?? '未声明'}`);

@@ -22,11 +22,22 @@ export interface PipelineNode {
   type: string;
   deps?: string[];
   branches?: string[];
+  /** Per-node return budget; defaults to RETURN_BUDGET_LIMIT or 3. */
+  returnLimit?: number;
   [key: string]: unknown;
 }
 
 export interface Pipeline {
   nodes: PipelineNode[];
+}
+
+export interface NodeTakeover {
+  /** Effective type before the takeover (normally `agent`). */
+  fromType: string;
+  /** ISO timestamp of the decision. */
+  at: string;
+  /** Account that made the takeover decision. */
+  by: string;
 }
 
 export interface NodeState {
@@ -38,9 +49,21 @@ export interface NodeState {
   attempt: number;
   round: number;
   selected: string | null;
+  /**
+   * The in-run assignee of a human node. A takeover sets it without touching
+   * the immutable pipeline snapshot; absent on older stored states and on
+   * nodes that still use the graph's assignment.
+   */
+  assignee?: string;
+  /** Run-scoped takeover metadata (§5.7), used to offer "persist" later. */
+  takeover?: NodeTakeover;
   error?: string;
   /** A preflight/auth failure the owner can retry without opening a decision. */
   retryable?: boolean;
+  /** Accepted external job for a tool node in `waiting_external` (§5.8). */
+  jobId?: string;
+  /** Tool-node JSON output; the `nodes.{id}.result.{path}` namespace reads it. */
+  result?: unknown;
 }
 
 export interface ReturnBudget {
@@ -79,6 +102,10 @@ export interface RunEvent {
   nodeId?: string;
   selected?: string;
   return?: { to: string; reason?: string };
+  /** Takeover target member (decision.takeover). */
+  assignee?: string;
+  /** Account that initiated a decision, recorded in takeover metadata. */
+  by?: string;
   error?: string;
   retryable?: boolean;
   [key: string]: unknown;
@@ -159,7 +186,8 @@ function childrenMap(state: RunState): Map<string, string[]> {
   return children;
 }
 
-function descendantsOf(state: RunState, nodeId: string): Set<string> {
+/** The node itself and every downstream node; a return resets this set. */
+export function descendantsOf(state: RunState, nodeId: string): Set<string> {
   const children = childrenMap(state);
   const seen = new Set<string>([nodeId]);
   const stack = [nodeId];
@@ -175,7 +203,8 @@ function descendantsOf(state: RunState, nodeId: string): Set<string> {
   return seen;
 }
 
-function ancestorsOf(state: RunState, nodeId: string): Set<string> {
+/** Every transitive dependency of the node, excluding the node itself. */
+export function ancestorsOf(state: RunState, nodeId: string): Set<string> {
   const seen = new Set<string>();
   const stack = [...state.nodes[nodeId].deps];
   while (stack.length) {
@@ -228,14 +257,19 @@ function updateRun(state: RunState): void {
   }
   if (state.status !== 'running') return;
 
-  const progressing = nodes.some((node) => node.status === 'ready' || node.status === 'running');
+  const progressing = nodes.some(
+    (node) =>
+      node.status === 'ready' ||
+      node.status === 'running' ||
+      node.status === 'waiting_external',
+  );
   const fatalFailure = nodes.some((node) => node.status === 'failed' && !node.retryable);
   const cancelled = nodes.some((node) => node.status === 'cancelled');
   if (!progressing && (fatalFailure || cancelled)) state.status = 'awaiting_decision';
 }
 
 function applyReturn(state: RunState, fromId: string, toId: string, reason: string): void {
-  const budget = state.returnBudget[toId] ?? { count: 0, limit: 3 };
+  const budget = state.returnBudget[toId] ?? fallbackBudget();
   budget.count += 1;
   state.returnBudget[toId] = budget;
 
@@ -249,6 +283,9 @@ function applyReturn(state: RunState, fromId: string, toId: string, reason: stri
     node.round = state.round;
     node.selected = null;
     delete node.error;
+    delete node.retryable;
+    delete node.jobId;
+    delete node.result;
   }
 }
 
@@ -263,7 +300,7 @@ function processReturn(state: RunState, fromId: string, toId: string, reason: st
     );
   }
 
-  const budget = state.returnBudget[toId] ?? { count: 0, limit: 3 };
+  const budget = state.returnBudget[toId] ?? fallbackBudget();
   if (budget.count >= budget.limit) {
     state.pendingReturn = { from: fromId, to: toId, reason };
     state.status = 'awaiting_decision';
@@ -277,7 +314,10 @@ function nodeDone(state: RunState, event: RunEvent): void {
   const nodeId = event.nodeId;
   ensure(nodeId, 'nodeId required');
   const node = getNode(state, nodeId);
-  ensure(node.status === 'running', `node ${node.id} is ${node.status}, not running`);
+  ensure(
+    node.status === 'running' || node.status === 'waiting_external',
+    `node ${node.id} is ${node.status}, not running`,
+  );
   ensure(!(event.selected && event.return), 'selected and return are exclusive');
   ensure(event.selected || event.return || node.type !== 'branch', `branch ${node.id} needs selected or return`);
 
@@ -289,6 +329,10 @@ function nodeDone(state: RunState, event: RunEvent): void {
   }
 
   node.status = 'done';
+  delete node.jobId;
+  if (node.type === 'tool' && event.result !== undefined) {
+    node.result = event.result;
+  }
 
   if (node.type === 'branch' && event.selected) {
     node.selected = event.selected;
@@ -344,14 +388,48 @@ function mutate(state: RunState, event: RunEvent): void {
     case 'node.done':
       nodeDone(state, event);
       return;
+    case 'node.external': {
+      const nodeId = event.nodeId;
+      ensure(nodeId, 'nodeId required');
+      ensure(typeof event.jobId === 'string' && event.jobId, 'jobId required');
+      const node = getNode(state, nodeId);
+      ensure(node.type === 'tool', `node ${node.id} is not a tool node`);
+      ensure(node.status === 'running', `node ${node.id} is ${node.status}, not running`);
+      node.status = 'waiting_external';
+      node.jobId = event.jobId;
+      return;
+    }
     case 'node.fail': {
       const nodeId = event.nodeId;
       ensure(nodeId, 'nodeId required');
       const node = getNode(state, nodeId);
-      ensure(node.status === 'running', `node ${node.id} is ${node.status}, not running`);
+      ensure(
+        node.status === 'running' || node.status === 'waiting_external',
+        `node ${node.id} is ${node.status}, not running`,
+      );
       node.status = 'failed';
       node.error = event.error ?? 'failed';
       node.retryable = event.retryable === true;
+      delete node.jobId;
+      return;
+    }
+    case 'node.assign': {
+      ensure(
+        state.status === 'running' || state.status === 'paused',
+        `cannot assign while ${state.status}`,
+      );
+      const nodeId = event.nodeId;
+      ensure(nodeId, 'nodeId required');
+      ensure(typeof event.assignee === 'string' && event.assignee, 'assignee required');
+      const node = getNode(state, nodeId);
+      ensure(node.type === 'human', `node ${node.id} is not a human node`);
+      ensure(
+        node.status === 'ready' || node.status === 'running',
+        `node ${node.id} is ${node.status}, not ready or running`,
+      );
+      node.assignee = event.assignee;
+      delete node.error;
+      delete node.retryable;
       return;
     }
     case 'node.cancel': {
@@ -363,11 +441,12 @@ function mutate(state: RunState, event: RunEvent): void {
       );
       const node = getNode(state, nodeId);
       ensure(
-        node.status === 'running' || node.status === 'ready',
+        node.status === 'running' || node.status === 'ready' || node.status === 'waiting_external',
         `node ${node.id} is ${node.status}, not running or ready`,
       );
       node.status = 'cancelled';
       delete node.retryable;
+      delete node.jobId;
       return;
     }
     case 'node.retry': {
@@ -382,6 +461,7 @@ function mutate(state: RunState, event: RunEvent): void {
       node.status = 'ready';
       delete node.error;
       delete node.retryable;
+      delete node.jobId;
       if (state.status === 'awaiting_decision' && !state.pendingReturn) state.status = 'running';
       return;
     }
@@ -389,7 +469,7 @@ function mutate(state: RunState, event: RunEvent): void {
       ensure(state.status === 'awaiting_decision', `cannot add round while ${state.status}`);
       const pending = state.pendingReturn;
       ensure(pending, 'no pending return');
-      const budget = state.returnBudget[pending.to] ?? { count: 0, limit: 3 };
+      const budget = state.returnBudget[pending.to] ?? fallbackBudget();
       budget.limit += 1;
       state.returnBudget[pending.to] = budget;
       state.status = 'running';
@@ -397,9 +477,78 @@ function mutate(state: RunState, event: RunEvent): void {
       applyReturn(state, pending.from, pending.to, pending.reason);
       return;
     }
+    /**
+     * §5.7: the run-scoped takeover turns an agent node into a human node
+     * without editing the immutable pipeline snapshot. The engine only owns
+     * the state transition; stopping the original session belongs to the
+     * caller.
+     */
+    case 'decision.takeover': {
+      ensure(state.status === 'awaiting_decision', `cannot take over while ${state.status}`);
+      const nodeId = event.nodeId;
+      ensure(nodeId, 'nodeId required');
+      ensure(typeof event.assignee === 'string' && event.assignee, 'assignee required');
+      const node = getNode(state, nodeId);
+      ensure(node.type === 'agent', `node ${node.id} is not an agent node`);
+      ensure(
+        node.status !== 'done' && node.status !== 'skipped',
+        `node ${node.id} is already finished`,
+      );
+
+      node.type = 'human';
+      node.assignee = event.assignee;
+      node.takeover = {
+        fromType: 'agent',
+        at: new Date().toISOString(),
+        by: typeof event.by === 'string' && event.by ? event.by : event.assignee,
+      };
+      node.status = node.deps.every((dep) =>
+        ['done', 'skipped'].includes(state.nodes[dep].status),
+      )
+        ? 'ready'
+        : 'blocked';
+      delete node.error;
+      delete node.retryable;
+      delete node.jobId;
+
+      state.pendingReturn = null;
+      state.status = 'running';
+      return;
+    }
     default:
       throw new EngineError(`unknown event: ${event.type}`);
   }
+}
+
+export const DEFAULT_RETURN_LIMIT = 3;
+
+/** The v1 default budget, overridable process-wide by `RETURN_BUDGET_LIMIT`. */
+export function defaultReturnLimit(): number {
+  const env = Number(process.env.RETURN_BUDGET_LIMIT);
+  if (Number.isInteger(env) && env > 0) return env;
+  return DEFAULT_RETURN_LIMIT;
+}
+
+/** Shorthand for a legacy state that has no budget entry yet. */
+function fallbackBudget(): ReturnBudget {
+  return { count: 0, limit: defaultReturnLimit() };
+}
+
+/**
+ * Node override wins, then RETURN_BUDGET_LIMIT, then the v1 default of 3.
+ * A malformed node value is an engine error, not a silent fallback.
+ */
+function returnLimitFor(node: PipelineNode): number {
+  if (node.returnLimit !== undefined) {
+    ensure(
+      typeof node.returnLimit === 'number' &&
+        Number.isInteger(node.returnLimit) &&
+        node.returnLimit > 0,
+      `node ${node.id} has invalid returnLimit`,
+    );
+    return node.returnLimit;
+  }
+  return defaultReturnLimit();
 }
 
 export function createRun({
@@ -413,6 +562,8 @@ export function createRun({
 }): RunState {
   const index = buildIndex(pipeline);
   const nodes: Record<string, NodeState> = {};
+  const returnBudget: Record<string, ReturnBudget> = {};
+  const pipelineNodes = new Map(pipeline.nodes.map((node) => [node.id, node]));
 
   for (const node of index.values()) {
     nodes[node.id] = {
@@ -425,6 +576,10 @@ export function createRun({
       round: 1,
       selected: null,
     };
+    returnBudget[node.id] = {
+      count: 0,
+      limit: returnLimitFor(pipelineNodes.get(node.id)!),
+    };
   }
 
   const state: RunState = {
@@ -433,7 +588,7 @@ export function createRun({
     status: 'running',
     round: 1,
     nodes,
-    returnBudget: {},
+    returnBudget,
     returns: [],
     pendingReturn: null,
     appliedEvents: [],

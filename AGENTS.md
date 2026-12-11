@@ -2,7 +2,7 @@
 
 ## Map
 
-- `apps/api` — NestJS API 与运行协调器；运行/节点状态机在 `src/engine.ts`，智能体执行在 `src/agent-runtime.ts`，节点 code-server 生命周期在 `src/workspace-runtime.ts`，项目共享目录与冲突基线在 `src/shared.ts`，输出声明与 glob 检查在 `src/artifacts.ts`。
+- `apps/api` — NestJS API 与运行协调器；运行/节点状态机在 `src/engine.ts`，智能体执行在 `src/agent-runtime.ts`，工具节点作业与外部作业轮询在 `src/tool-jobs.ts`，工具节点配置与轮询退避在 `src/tool-nodes.ts`，外部作业并发在 `src/tool-concurrency.ts`，判断节点的公式配置与求值、agent 评估配置与结果校验在 `src/branch.ts`、受限公式语法在 `src/formula.ts`，插件 manifest 与输入 schema 校验在 `src/plugins.ts`，节点 code-server 生命周期在 `src/workspace-runtime.ts`，项目共享目录与冲突基线在 `src/shared.ts`，输出声明与 glob 检查在 `src/artifacts.ts`。
 - `apps/web` — React + Vite 前端（流水线画布、节点面板）。
 - `infra/harness` — 容器内的 pi ACP 会话运行器，经 `/control` 交换结果（[ADR-0013](docs/adr/0013-in-container-pi-session-over-control-mounts.md)）。
 - `scripts/` — smoke 与开发辅助脚本。
@@ -15,6 +15,8 @@
 `npm run check` = 类型检查（api + web）+ 全部测试（api vitest + harness 契约测试）。提交前由 `.githooks/pre-commit` 执行；新克隆后运行一次 `git config core.hooksPath .githooks`。
 
 端到端冒烟：`npm run smoke`，默认打 `http://127.0.0.1:3001/api`，可用 `API_BASE` 覆盖。
+
+M2 验收：`npm run e2e:m2`（需要 `DATABASE_URL` 与 `ADMIN_PASSWORD`；脚本自带临时 API 与示例 runner，覆盖 §11 第 4–8 步与外部作业跨重启收敛，第 1–3 步所需的角色卡/插件/成员授予由脚本预置）。证据与已知限制见 [M2 出口检查表](docs/product/m2-acceptance.md)。
 
 ## Gotchas
 

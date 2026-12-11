@@ -20,7 +20,7 @@ function serviceWith(query: (sql: string, values?: unknown[]) => unknown) {
   const pool = { query: vi.fn(query) };
   const projects = { access: vi.fn(async () => ({})) };
   const audit = { record: vi.fn(async () => {}) };
-  const service = new RunService(pool as any, projects as any, audit as any);
+  const service = new RunService(pool as any, projects as any, audit as any, undefined, undefined, undefined, {} as any);
   return { service, pool, projects };
 }
 

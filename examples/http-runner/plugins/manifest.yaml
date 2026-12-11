@@ -1,0 +1,57 @@
+id: example.http-runner
+name: 外部 HTTP runner 示例
+version: 1.0.0
+operations:
+  - id: report
+    name: 生成报告
+    inputSchema:
+      type: object
+      additionalProperties: false
+      properties:
+        label:
+          type: string
+          minLength: 1
+          maxLength: 128
+        mode:
+          type: string
+          enum: [sync, async]
+        delayMs:
+          type: integer
+          minimum: 0
+          maximum: 60000
+        fail:
+          type: boolean
+      required: []
+    outputSchema:
+      type: object
+      properties:
+        ok:
+          type: boolean
+        label:
+          type: string
+        mode:
+          type: string
+        delayMs:
+          type: integer
+        jobId:
+          type: string
+        runner:
+          type: string
+      required: [ok, label, mode, delayMs, jobId, runner]
+      additionalProperties: false
+    executor:
+      type: http
+      # Windows 上请用 127.0.0.1；原因见 README「Windows 注意」。
+      endpoint: http://127.0.0.1:19090/operations/report
+      timeoutSeconds: 30
+      pollIntervalMs: 200
+      headers:
+        Authorization: Bearer ${PLUGIN_TOKEN}
+    artifacts:
+      - name: report
+        path: results/report.json
+        required: true
+    secrets: [PLUGIN_TOKEN]
+permissions:
+  network: [127.0.0.1]
+  filesystem: [node]

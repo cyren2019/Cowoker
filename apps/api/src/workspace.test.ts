@@ -1,12 +1,33 @@
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Account } from './auth';
-import { nodeDirectory, projectSharedDirectory } from './paths';
+import { DATA_DIR, nodeDirectory, projectSharedDirectory } from './paths';
 import type { Graph } from './projects';
 import type { WorkspaceContainers } from './workspace-runtime';
 import { WorkspaceService, parseWorkspaceUri } from './workspace';
+
+// Isolate the workspace paths from other test files: `runs-workspace.test.ts`
+// uses the default DATA_DIR and removes `projects/p1`, which otherwise races
+// with this file's `mkdirSync` on Windows.
+vi.mock('./paths', async () => {
+  const fs = await import('node:fs');
+  const osModule = await import('node:os');
+  const pathModule = await import('node:path');
+  const root = fs.mkdtempSync(pathModule.join(osModule.tmpdir(), 'cowoker-ws-service-paths-'));
+  return {
+    DATA_DIR: root,
+    PLUGINS_DIR: pathModule.join(root, 'plugins'),
+    projectDirectory: (projectId: string) => pathModule.join(root, projectId),
+    nodeDirectory: (projectId: string, nodeId: string) =>
+      pathModule.join(root, projectId, nodeId),
+    projectSharedDirectory: (projectId: string) =>
+      pathModule.join(root, projectId, 'shared'),
+    projectMetadataDirectory: (projectId: string) =>
+      pathModule.join(root, projectId, '.cowoker'),
+  };
+});
 
 const account = (id: string, isAdmin = false): Account => ({
   id,
@@ -110,6 +131,7 @@ const roots: string[] = [];
 
 afterEach(() => {
   while (roots.length) rmSync(roots.pop()!, { recursive: true, force: true });
+  rmSync(DATA_DIR, { recursive: true, force: true });
 });
 
 function setup(
@@ -128,6 +150,11 @@ function setup(
   pool.role = options.role ?? 'member';
   pool.nodeType = options.nodeType ?? 'human';
   pool.run = 'run' in options ? options.run : runRecord();
+  // The run's node state mirrors the snapshot graph; keep the fixture
+  // consistent when a test changes the node type.
+  if (!('run' in options) && options.nodeType && pool.run) {
+    pool.run.state.nodes.h.type = options.nodeType;
+  }
   const project = {
     id: 'p1',
     status: options.projectStatus ?? 'active',
@@ -389,6 +416,25 @@ describe('WorkspaceService file permissions', () => {
     expect(readFileSync(path.join(pool.dir, 'notes', 'plan.md'), 'utf8')).toBe('done');
   });
 
+  it('rejects writes into platform directories', async () => {
+    const { service, pool } = setup();
+
+    for (const relativePath of [
+      '.rounds/1/x',
+      '.cowoker/memory/x',
+      '.pi/x',
+      '.rounds\\1\\x',
+      'notes/.cowoker/memory/x',
+    ]) {
+      await expect(
+        service.write(assignee, 'p1', 'h', relativePath, 'x'),
+      ).rejects.toThrow(/平台目录/);
+      expect(existsSync(path.join(pool.dir, relativePath.replace(/\\/g, path.sep)))).toBe(
+        false,
+      );
+    }
+  });
+
   it('rejects writes after the node is submitted', async () => {
     const { service } = setup({ run: runRecord('running', 'done') });
 
@@ -420,5 +466,51 @@ describe('WorkspaceService.close', () => {
     await expect(service.close(assignee, 'p1', 'h')).resolves.toEqual({ ok: true });
     await expect(service.close(owner, 'p1', 'h')).resolves.toEqual({ ok: true });
     expect(manager.stop).toHaveBeenCalledWith('p1', 'h', 'closed');
+  });
+});
+
+describe('WorkspaceService takeover state', () => {
+  const takeoverGraph: Graph = {
+    nodes: [
+      { id: 'a', type: 'agent', deps: [] },
+      { id: 'h', type: 'agent', deps: ['a'], assigneeId: 'assignee' },
+      { id: 'b', type: 'human', deps: ['h'], assigneeId: 'assignee' },
+    ],
+  };
+
+  function takeoverRun() {
+    const run = runRecord('running', 'running');
+    run.state.nodes.h = { ...run.state.nodes.h, type: 'human', assignee: 'member' };
+    return run;
+  }
+
+  it('uses the effective state node type and assignee over the graph snapshot', async () => {
+    const { service, manager } = setup({
+      run: takeoverRun(),
+      graph: takeoverGraph,
+      nodeType: 'agent',
+    });
+
+    await expect(service.open(member, 'p1', 'h')).resolves.toMatchObject({
+      url: '/workspace/p1/h/',
+    });
+    expect(manager.open).toHaveBeenCalled();
+    await expect(service.write(member, 'p1', 'h', 'notes/plan.md', 'done')).resolves.toEqual({
+      ok: true,
+    });
+    await expect(service.list(member, 'p1', 'h')).resolves.toMatchObject({
+      files: [{ path: 'notes/plan.md' }],
+    });
+  });
+
+  it('rejects the original agent assignee after takeover', async () => {
+    const { service, manager } = setup({
+      run: takeoverRun(),
+      graph: takeoverGraph,
+      nodeType: 'agent',
+    });
+
+    await expect(service.open(assignee, 'p1', 'h')).rejects.toThrow(/承担者/);
+    expect(manager.open).not.toHaveBeenCalled();
   });
 });

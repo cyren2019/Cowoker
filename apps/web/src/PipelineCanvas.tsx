@@ -98,6 +98,9 @@ export function PipelineCanvas({ graph, run, selectedId, onSelect, onChange }: P
     }
     const target = graph.nodes.find((node) => node.id === connection.target);
     if (!target || (target.deps ?? []).includes(connection.source)) return;
+    // A branch node's out-edges come from its pass/fail mapping in the
+    // inspector, so a free-drawn edge would create an unmapped target.
+    if (graph.nodes.find((node) => node.id === connection.source)?.type === 'branch') return;
     if (dependsOn(connection.source, connection.target)) return;
 
     setEdges((current) =>

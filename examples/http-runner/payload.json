@@ -1,0 +1,5 @@
+{
+  "label": "windows-demo",
+  "mode": "async",
+  "delayMs": 800
+}

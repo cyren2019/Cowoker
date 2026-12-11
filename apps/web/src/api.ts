@@ -3,9 +3,13 @@ import type {
   CredentialSummary,
   FileEntry,
   Graph,
+  NodeRoundHistory,
   Project,
+  ReturnPackage,
   RoleCard,
   Run,
+  RunQueueSnapshot,
+  RunRound,
   SharedChanges,
 } from './types';
 
@@ -107,6 +111,44 @@ export const api = {
   createRun: (projectId: string) =>
     request<Run>(`/projects/${projectId}/runs`, { method: 'POST' }),
   run: (runId: string) => request<Run>(`/runs/${runId}`),
+  runQueue: (runId: string) =>
+    request<RunQueueSnapshot>(`/runs/${runId}/queue`),
+  runEvent: (runId: string, type: 'run.pause' | 'run.resume' | 'run.cancel') =>
+    request<{ state: any }>(`/runs/${runId}/events`, {
+      method: 'POST',
+      body: JSON.stringify({ type }),
+    }),
+  cancelNode: (runId: string, nodeId: string) =>
+    request<{ state: any }>(`/runs/${runId}/nodes/${nodeId}/cancel`, {
+      method: 'POST',
+    }),
+  assignNode: (runId: string, nodeId: string, assigneeId: string, reason = '') =>
+    request<{ state: any }>(`/runs/${runId}/nodes/${nodeId}/assign`, {
+      method: 'POST',
+      body: JSON.stringify({ assigneeId, reason }),
+    }),
+  persistTakeover: (runId: string, nodeId: string) =>
+    request<{ graph: Graph }>(`/runs/${runId}/nodes/${nodeId}/persist-takeover`, {
+      method: 'POST',
+    }),
+  decide: (
+    runId: string,
+    body: {
+      action: 'add-round' | 'takeover' | 'terminate';
+      nodeId?: string;
+      assigneeId?: string;
+      reason?: string;
+    },
+  ) =>
+    request<{ state: any }>(`/runs/${runId}/decisions`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  runRounds: (runId: string) => request<RunRound[]>(`/runs/${runId}/rounds`),
+  nodeRounds: (runId: string, nodeId: string) =>
+    request<NodeRoundHistory[]>(`/runs/${runId}/nodes/${nodeId}/rounds`),
+  returnPackage: (runId: string, nodeId: string) =>
+    request<ReturnPackage>(`/runs/${runId}/nodes/${nodeId}/return-package`),
   startNode: (runId: string, nodeId: string) =>
     request<{ state: any }>(`/runs/${runId}/nodes/${nodeId}/start`, { method: 'POST' }),
   submitNode: (
@@ -114,10 +156,15 @@ export const api = {
     nodeId: string,
     note: string,
     confirmSharedChanges = false,
+    returnRequest?: { to: string; reason: string },
   ) =>
     request<{ state: any }>(`/runs/${runId}/nodes/${nodeId}/submit`, {
       method: 'POST',
-      body: JSON.stringify({ note, confirmSharedChanges }),
+      body: JSON.stringify({
+        note,
+        confirmSharedChanges,
+        ...(returnRequest ? { return: returnRequest } : {}),
+      }),
     }),
 
   sharedFiles: (projectId: string) =>

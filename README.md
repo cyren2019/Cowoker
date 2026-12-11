@@ -2,9 +2,9 @@
 
 面向工控研发团队的本地部署协作平台。项目是一条版本化流水线，节点是工作项；人工节点与智能体节点通过节点私有目录中的交付物交接。
 
-当前仓库处于 **M1（骨架与最小闭环）**：登录/会话、项目与成员、流水线画布、角色卡版本、带事件溯源的运行状态机、真实 pi（`1.9.0`）ACP harness 与标签化容器运行时、宽限取消与并发排队、项目级模型凭据、节点工作区文件与 code-server 工作区、项目共享目录与提交前冲突确认、输出声明校验、会话 transcript 与用量、审计与 Docker Compose 已打通。暂停/恢复与退回裁决 UI、完整权限矩阵仍在后续迭代（见文末）。
+当前仓库处于 **M2（闭环与工具）**：在 M1 的骨架与最小闭环之上，已打通退回/轮次/退回包、等待裁决与加轮/接管/终止、运行控制 UI、工具节点（subprocess/HTTP、异步作业与跨 API 重启恢复）、判断分支、节点删除归档与项目生命周期，以及 Windows 外部 HTTP runner 示例。v1 验收脚本 §11 第 4–8 步与“外部作业跨重启收敛”由 `npm run e2e:m2` 自动验证；第 1–3 步所需的角色卡/插件/成员授予按脚本策略预置（系统区 UI 在 M3，见 [M2 出口检查表](docs/product/m2-acceptance.md)）。看板/记忆/通知在 M4。
 
-- 设计文档：[v1 规格](docs/product/v1-spec.md) · [实施计划](docs/product/v1-implementation-plan.md) · [M1 出口检查表](docs/product/m1-acceptance.md) · [术语表](GLOSSARY.md)
+- 设计文档：[v1 规格](docs/product/v1-spec.md) · [实施计划](docs/product/v1-implementation-plan.md) · [M1 出口检查表](docs/product/m1-acceptance.md) · [M2 出口检查表](docs/product/m2-acceptance.md) · [术语表](GLOSSARY.md)
 - 关键决策：[ADR](docs/adr/)
 
 ## 容器快速启动
@@ -46,6 +46,7 @@ AGENT_RUNTIME=container
 HARNESS_IMAGE=cowoker/harness-pi:1.9.0
 AGENT_CONCURRENCY_GLOBAL=4
 AGENT_CONCURRENCY_PROJECT=2
+TOOL_CONCURRENCY_GLOBAL=8
 # docker volume inspect infra_cowoker-data --format '{{ .Mountpoint }}'
 DATA_HOST_DIR=/var/lib/docker/volumes/infra_cowoker-data/_data
 ```
@@ -126,6 +127,8 @@ npm test               # 运行状态机、运行时、凭据、用量与服务�
 npm run test:harness   # 只跑 harness 会话契约测试
 ADMIN_PASSWORD=<与 API 一致> npm run smoke
 # 打容器入口：API_BASE=http://127.0.0.1:8080/api ADMIN_PASSWORD=... npm run smoke
+# M2 验收（自带 API 与示例 runner；需要一个可连接的 Postgres）
+DATABASE_URL=postgres://cowoker:<密码>@127.0.0.1:5433/cowoker ADMIN_PASSWORD=... npm run e2e:m2
 ```
 
 `npm run check` 由 `.githooks/pre-commit` 在提交前执行；新克隆后运行一次 `git config core.hooksPath .githooks`。
@@ -164,6 +167,19 @@ DATABASE_URL=postgres://cowoker:<POSTGRES_PASSWORD>@127.0.0.1:5433/cowoker \
 MEMBER_PASSWORD=<至少 8 位> npm run member:create -- e2e-peer
 ```
 
+## M2 验收
+
+[M2 出口检查表](docs/product/m2-acceptance.md) 把 v1 验收脚本 §11 第 4–8 步与“外部作业跨重启收敛”映射到可执行证据；第 1–3 步所需的角色卡/插件/成员授予由脚本预置（系统区 UI 在 M3）。脚本自带 API 与示例 HTTP runner，只需要一个可连接的 Postgres：
+
+```bash
+DATABASE_URL=postgres://cowoker:<密码>@127.0.0.1:5433/cowoker \
+ADMIN_PASSWORD=... npm run e2e:m2
+# 调试：保留临时 DATA_DIR/PLUGINS_DIR
+DATABASE_URL=... ADMIN_PASSWORD=... npm run e2e:m2 -- --keep
+```
+
+它预置四张种子角色卡、一个工具插件、两个成员与角色授予，跑通准备（agent）→ 仿真（人工）→ 汇总（agent）→ 评审（人工），另并行核对工况与异步工具节点；在工具节点 `waiting_external` 时重启 API 并验证外部作业收敛，随后评审退回仿真，核对轮次 2、只重置目标及下游、轮次历史、退回包与 `.rounds/1` 快照。2026-12-11 在 Windows + `postgres:17-alpine` 上实际通过：`M2 E2E OK`（85 PASS / 0 FAIL）。fake harness 只写 `agent-output.md`，不使用 `case-matrix.yaml`；真实 pi 路径见 M1 验收。
+
 ## 目录
 
 ```
@@ -175,7 +191,7 @@ spikes          M0 技术验证（ACP、code-server、状态机、插件执行�
 scripts         端到端冒烟、真实模式验收与恢复脚本（lib/ 为共享客户端）
 ```
 
-## M1 已完成 / 待续
+## 已完成 / 待续
 
 已完成：
 
@@ -188,6 +204,7 @@ scripts         端到端冒烟、真实模式验收与恢复脚本（lib/ 为�
 - 重启恢复先停止旧 harness 容器，再把中断的智能体节点 `fail → retry` 重排
 - 取消：`run.cancel` 与 `POST /runs/:id/nodes/:nodeId/cancel`；运行时先 5 秒宽限（容器 SIGTERM → ACP `session/cancel`）再 kill，节点 `cancelled` 并写审计
 - 并发：全局默认 4、单项目默认 2（`AGENT_CONCURRENCY_GLOBAL` / `AGENT_CONCURRENCY_PROJECT`），就绪节点按 FIFO 排队，超限保持 `ready`
+- 工具节点：插件 operation 绑定与运行前校验（插件/版本、`inputSchema`）、同步完成或 `202 + jobId` 异步作业、退避轮询、超时/取消 `DELETE` 与审计、产物按 output 声明校验；外部作业全局默认 8（`TOOL_CONCURRENCY_GLOBAL`），超限保持 `ready`，API 重启后恢复轮询
 - 预检/认证失败立即 `failed` 且可读，标记为可重试，不会自动进入等待裁决
 - 项目级模型凭据：AES-256-GCM 加密、按项目 + provider、负责人/管理员维护、只写不读与审计；按角色卡模型解析、解密后写入每会话临时 `PI_CODING_AGENT_DIR`
 - 真实 pi `1.9.0` ACP harness：session brief（节点/角色卡/运行轮次/上游产物/输出声明/沙箱策略）、包装器与空挂载遮蔽项目 `.pi` 与上下文文件、可读的缺凭据/预检/harness 错误
@@ -201,6 +218,6 @@ scripts         端到端冒烟、真实模式验收与恢复脚本（lib/ 为�
 
 待续（按实施计划）：
 
-- 角色授予、代理角色、完整节点级权限矩阵（M3）
-- 暂停/恢复/取消/退回裁决的 UI、看板、记忆、工具插件
-- 镜像基于锁文件的可复现构建（M5）
+- 系统区：角色卡版本管理 UI、工具插件/ harness/模型密钥管理、完整节点级权限矩阵（M3）
+- 看板、项目/节点记忆、站内通知（M4）
+- 镜像基于锁文件的可复现构建与容量/离线交付（M5）

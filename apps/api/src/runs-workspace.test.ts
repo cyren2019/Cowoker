@@ -44,11 +44,21 @@ function runRecord(
 }
 
 beforeEach(() => {
-  rmSync(projectDirectory('p1'), { recursive: true, force: true });
+  rmSync(projectDirectory('p1'), {
+    recursive: true,
+    force: true,
+    maxRetries: 5,
+    retryDelay: 100,
+  });
 });
 
 afterEach(() => {
-  rmSync(projectDirectory('p1'), { recursive: true, force: true });
+  rmSync(projectDirectory('p1'), {
+    recursive: true,
+    force: true,
+    maxRetries: 5,
+    retryDelay: 100,
+  });
 });
 
 function setup(
@@ -113,6 +123,7 @@ function setup(
     undefined,
     workspaces as any,
     shared as any,
+    {} as any,
   );
   return { service, workspaces, audit, client, shared };
 }

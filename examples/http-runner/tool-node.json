@@ -1,0 +1,22 @@
+{
+  "id": "report",
+  "type": "tool",
+  "name": "生成示例报告",
+  "deps": [],
+  "position": { "x": 0, "y": 0 },
+  "pluginId": "example.http-runner",
+  "pluginVersion": "1.0.0",
+  "operationId": "report",
+  "inputs": {
+    "label": "Windows 工具节点示例",
+    "mode": "async",
+    "delayMs": 1000
+  },
+  "secrets": {
+    "PLUGIN_TOKEN": "http_runner"
+  },
+  "timeoutSeconds": 30,
+  "outputs": [
+    { "name": "report", "glob": "results/report.json", "required": true }
+  ]
+}

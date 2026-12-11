@@ -48,6 +48,10 @@ create table if not exists projects (
   created_at timestamptz not null default now()
 );
 
+-- #20: archived projects are retained for 30 days before hard deletion.
+alter table projects
+  add column if not exists archived_at timestamptz;
+
 create table if not exists project_members (
   project_id text not null references projects(id) on delete cascade,
   account_id text not null references accounts(id) on delete cascade,
@@ -108,6 +112,30 @@ create table if not exists project_nodes (
   primary key (project_id, node_id)
 );
 
+-- #19: a node removed from the draft is archived, or deferred while an active
+-- run still references its snapshot.
+create table if not exists pending_node_archives (
+  project_id text not null references projects(id) on delete cascade,
+  node_id text not null,
+  type text not null default '',
+  name text not null default '',
+  requested_by text references accounts(id),
+  reason text not null default '',
+  requested_at timestamptz not null default now(),
+  primary key (project_id, node_id)
+);
+
+create table if not exists archived_nodes (
+  project_id text not null references projects(id) on delete cascade,
+  node_id text not null,
+  type text not null default '',
+  name text not null default '',
+  dir text not null,
+  archived_by text references accounts(id),
+  archived_at timestamptz not null default now(),
+  primary key (project_id, node_id)
+);
+
 create table if not exists project_credentials (
   project_id text not null references projects(id) on delete cascade,
   provider text not null,
@@ -146,6 +174,24 @@ create table if not exists run_events (
 
 create index if not exists run_events_run_seq on run_events(run_id, seq);
 
+-- #13: accepted external tool jobs. Durable so polling resumes after a restart.
+create table if not exists external_jobs (
+  job_id text primary key,
+  run_id text not null references runs(id) on delete cascade,
+  node_id text not null,
+  origin text not null,
+  deadline timestamptz not null,
+  plugin_id text not null,
+  plugin_version text not null,
+  operation_id text not null,
+  status text not null default 'submitted',
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create index if not exists external_jobs_run_node
+  on external_jobs(run_id, node_id, status);
+
 create table if not exists usage_records (
   id bigserial primary key,
   run_id text not null references runs(id) on delete cascade,
@@ -166,6 +212,22 @@ create table if not exists usage_records (
 
 create index if not exists usage_records_run_node
   on usage_records(run_id, node_id, created_at);
+
+-- #16: one row per returned round. "package" is the return package (from/to,
+-- finished round, per-node artifact manifests and target memory).
+create table if not exists run_rounds (
+  run_id text not null references runs(id) on delete cascade,
+  round integer not null,
+  finished_round integer not null,
+  from_node text not null,
+  to_node text not null,
+  reason text not null default '',
+  package jsonb not null default '{}'::jsonb,
+  created_at timestamptz not null default now(),
+  primary key (run_id, round)
+);
+
+create index if not exists run_rounds_run on run_rounds(run_id, round);
 
 create table if not exists audit_records (
   id bigserial primary key,

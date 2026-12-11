@@ -16,6 +16,14 @@ import {
 } from './artifacts';
 import { recordAuditSafely, type AuditSink } from './audit-sink';
 import {
+  DECISION_FILE,
+  evaluateDecisionResult,
+  readDecisionResult,
+  writeDecisionArtifact,
+  type BranchDecision,
+  type BranchMap,
+} from './branch';
+import {
   COWOKER_LABELS,
   HARNESS_CONTAINER_KIND,
   stopFailureAction,
@@ -40,6 +48,7 @@ import {
   HARNESS_WORK_DIR,
   MASKED_CONTEXT_FILES,
   renderSessionBriefPrompt,
+  type BriefReturnPackage,
 } from './session-brief';
 
 /** A directory an agent may read as an input: an upstream node's private directory. */
@@ -52,6 +61,14 @@ export interface AgentProfile {
   harness?: string;
   model?: string;
   prompt?: string;
+}
+
+/** Agent-evaluated branch: where the judgment lands and how it is checked. */
+export interface DecisionExecutionConfig {
+  /** File under the node directory the agent must write, e.g. decision-result.json. */
+  resultFile: string;
+  resultSchema: Record<string, unknown> | boolean;
+  branchMap: BranchMap;
 }
 
 export interface AgentRoleCard {
@@ -90,6 +107,12 @@ export interface AgentExecution {
   outputs: string | null;
   /** Machine-checkable output declaration used to gate completion. */
   artifactSpecs: OutputSpec[];
+  /** Deadline for an agent-evaluated branch; absent for regular agent nodes. */
+  timeoutMs?: number;
+  /** Present when this execution judges a branch instead of doing node work. */
+  decision?: DecisionExecutionConfig;
+  /** Previous-round context when this node was reset by a return (ticket #16). */
+  returnPackage?: BriefReturnPackage | null;
 }
 
 export interface AgentUsage {
@@ -161,7 +184,12 @@ export interface AgentRuntime {
 
 /** Run-state transitions and metering the executor reports to the coordinator. */
 export interface AgentNodeSink {
-  done(runId: string, nodeId: string, note?: string): Promise<void>;
+  done(
+    runId: string,
+    nodeId: string,
+    note?: string,
+    detail?: { selected?: string; pass?: boolean },
+  ): Promise<void>;
   fail(
     runId: string,
     nodeId: string,
@@ -205,6 +233,11 @@ export class AgentNodeExecutor {
   ) {}
 
   async run(execution: AgentExecution): Promise<void> {
+    if (execution.decision) {
+      await this.runDecision(execution);
+      return;
+    }
+
     const target = execution.runId;
     const detail = {
       nodeId: execution.nodeId,
@@ -302,6 +335,145 @@ export class AgentNodeExecutor {
     });
   }
 
+  /**
+   * Agent-evaluated branch (ticket #15): run the judging session, read the
+   * structured judgment, validate it and only then emit `selected`. A timeout
+   * or any schema/contract failure fails the node; no default branch is taken.
+   */
+  private async runDecision(execution: AgentExecution): Promise<void> {
+    const config = execution.decision!;
+    const target = execution.runId;
+    const detail = {
+      nodeId: execution.nodeId,
+      projectId: execution.projectId,
+      round: execution.round,
+      attempt: execution.attempt,
+    };
+
+    try {
+      // A retry must never accept the previous attempt's judgment if this
+      // session fails to write a new one.
+      rmSync(path.join(execution.nodeDir, config.resultFile), { force: true });
+    } catch (error) {
+      await this.failDecision(execution, detail, 'branch.agent.failed',
+        `无法清理旧的判断结果：${errorMessage(error)}`);
+      return;
+    }
+
+    let outcome: AgentRunOutcome;
+    try {
+      outcome = await this.executeDecision(execution);
+    } catch (error) {
+      await this.failDecision(execution, detail, 'branch.agent.failed', errorMessage(error));
+      return;
+    }
+
+    await this.recordUsage(execution, outcome.usage);
+
+    if (!outcome.ok && outcome.cancelled) {
+      await recordAuditSafely(this.audit, 'branch.agent.cancelled', target, {
+        ...detail,
+        ...usageAudit(outcome.usage),
+      }, 'agent runtime');
+      return;
+    }
+
+    if (!outcome.ok) {
+      await this.failDecision(execution, detail, 'branch.agent.failed', outcome.error, {
+        retryable: outcome.retryable,
+        usage: outcome.usage,
+      });
+      return;
+    }
+
+    let decision: BranchDecision;
+    try {
+      const judgment = readDecisionResult(execution.nodeDir, config.resultFile);
+      decision = evaluateDecisionResult(judgment, config);
+      writeDecisionArtifact(execution.nodeDir, decision);
+    } catch (error) {
+      await this.failDecision(execution, detail, 'branch.agent.invalid',
+        errorMessage(error), { usage: outcome.usage });
+      return;
+    }
+
+    try {
+      await this.sink.done(execution.runId, execution.nodeId, decision.reason, {
+        selected: decision.selected,
+        pass: decision.pass,
+      });
+    } catch (error) {
+      const message = `完成事件写入失败：${errorMessage(error)}`;
+      console.error('[executor] branch done:', error);
+      // A failed node must not keep a deliverable claiming a selected branch.
+      rmSync(path.join(execution.nodeDir, DECISION_FILE), { force: true });
+      await this.sink
+        .fail(execution.runId, execution.nodeId, message, { retryable: false })
+        .catch((failure) => console.error('[executor] fallback node.fail:', failure));
+      return;
+    }
+
+    await recordAuditSafely(this.audit, 'branch.agent.completed', target, {
+      ...detail,
+      ...usageAudit(outcome.usage),
+      pass: decision.pass,
+      reason: decision.reason,
+      selected: decision.selected,
+    }, 'agent runtime');
+  }
+
+  /** Records a decision failure and fails the node; no branch is selected. */
+  private async failDecision(
+    execution: AgentExecution,
+    detail: Record<string, unknown>,
+    action: string,
+    error: string,
+    options: { retryable?: boolean; usage?: AgentUsage } = {},
+  ): Promise<void> {
+    await recordAuditSafely(this.audit, action, execution.runId, {
+      ...detail,
+      ...usageAudit(options.usage),
+      error,
+    }, 'agent runtime');
+    await this.sink.fail(execution.runId, execution.nodeId, error, {
+      retryable: options.retryable === true,
+    });
+  }
+
+  /** Enforces the node's decision deadline and stops the session on expiry. */
+  private async executeDecision(execution: AgentExecution): Promise<AgentRunOutcome> {
+    const timeoutMs = execution.timeoutMs;
+    if (timeoutMs === undefined) return this.runtime.execute(execution);
+
+    const timeoutMarker = Symbol('decision-timeout');
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<typeof timeoutMarker>((resolve) => {
+      timer = setTimeout(() => resolve(timeoutMarker), timeoutMs);
+    });
+    const running = this.runtime
+      .execute(execution)
+      .catch((error): AgentRunOutcome => ({ ok: false, error: errorMessage(error) }));
+
+    const first = await Promise.race([running, timeout]);
+    if (timer) clearTimeout(timer);
+
+    if (first === timeoutMarker) {
+      await this.runtime
+        .cancel?.({ runId: execution.runId, nodeId: execution.nodeId })
+        .catch((error) => console.error('[executor] decision cancel:', error));
+      // The stopped session usually writes its result on SIGTERM; wait briefly
+      // so a timed-out judging turn is still metered and its transcript path
+      // is recorded. A session that never settles must not block the failure.
+      const settled = await settleWithin(running, DECISION_CANCEL_SETTLE_MS);
+      return {
+        ok: false,
+        error: `判断评估超时（${formatSeconds(timeoutMs)} 秒），未选择分支`,
+        ...(settled?.usage ? { usage: settled.usage } : {}),
+      };
+    }
+    return first;
+  }
+
   /** A metering failure must not hide the domain outcome. */
   private async recordUsage(
     execution: AgentExecution,
@@ -369,6 +541,19 @@ export class FakeAgentRuntime implements AgentRuntime {
       `# ${execution.nodeName}\n\nFake harness output at ${new Date().toISOString()}\n`,
       'utf8',
     );
+    // Fake mode cannot run real work, so for literal declared paths (no glob
+    // metacharacters) it writes a deterministic placeholder. That keeps
+    // acceptance flows such as `case-matrix.yaml` satisfiable without a real
+    // harness, while wildcard specs remain unsatisfied as documented.
+    for (const spec of execution.artifactSpecs) {
+      if (!spec.glob || /[*?[]/.test(spec.glob)) continue;
+      const segments = spec.glob.replace(/\\/g, '/').split('/');
+      if (path.isAbsolute(spec.glob) || segments.includes('..')) continue;
+      const file = path.join(execution.nodeDir, ...segments);
+      if (existsSync(file)) continue;
+      mkdirSync(path.dirname(file), { recursive: true });
+      writeFileSync(file, `# fake artifact: ${spec.glob}\n`, 'utf8');
+    }
     return { ok: true, summary: 'fake harness completed' };
   }
 
@@ -388,6 +573,8 @@ export class FakeAgentRuntime implements AgentRuntime {
 export const DEFAULT_HARNESS_IMAGE = 'cowoker/harness-pi:1.9.0';
 export const DEFAULT_PI_COMMAND = '/app/bin/pi-cowoker';
 export const CANCEL_GRACE_SECONDS = 5;
+/** How long a timed-out decision waits for the session to report its usage. */
+const DECISION_CANCEL_SETTLE_MS = 1000;
 
 export interface ContainerAgentRuntimeOptions {
   runner: ContainerRunner;
@@ -590,25 +777,38 @@ export class ContainerAgentRuntime implements AgentRuntime {
    * the per-session pi config and the session brief into mounted directories.
    */
   private async prepare(execution: AgentExecution): Promise<PreparedSession> {
-    if (execution.roleCardError) {
-      throw new HarnessConfigError(
-        `无法读取节点绑定的角色卡：${execution.roleCardError}`,
-      );
-    }
-    if (!execution.roleCard) {
-      throw new HarnessConfigError(
-        '智能体节点未绑定角色卡，无法确定模型与任务。请在流水线中为节点选择角色卡版本。',
-      );
-    }
-    const requestedHarness = execution.roleCard.agentProfile?.harness;
-    if (
-      typeof requestedHarness === 'string' &&
-      requestedHarness.trim() &&
-      requestedHarness.trim().toLowerCase() !== 'pi'
-    ) {
-      throw new HarnessConfigError(
-        `角色卡指定的 harness「${requestedHarness}」不受支持；M1 只支持 pi。`,
-      );
+    if (execution.decision) {
+      if (!execution.model?.trim()) {
+        throw new HarnessConfigError(
+          '判断节点（agent 模式）未配置模型，无法启动评估会话。',
+        );
+      }
+      if (!execution.prompt?.trim()) {
+        throw new HarnessConfigError(
+          '判断节点（agent 模式）未配置 prompt，无法启动评估会话。',
+        );
+      }
+    } else {
+      if (execution.roleCardError) {
+        throw new HarnessConfigError(
+          `无法读取节点绑定的角色卡：${execution.roleCardError}`,
+        );
+      }
+      if (!execution.roleCard) {
+        throw new HarnessConfigError(
+          '智能体节点未绑定角色卡，无法确定模型与任务。请在流水线中为节点选择角色卡版本。',
+        );
+      }
+      const requestedHarness = execution.roleCard.agentProfile?.harness;
+      if (
+        typeof requestedHarness === 'string' &&
+        requestedHarness.trim() &&
+        requestedHarness.trim().toLowerCase() !== 'pi'
+      ) {
+        throw new HarnessConfigError(
+          `角色卡指定的 harness「${requestedHarness}」不受支持；M1 只支持 pi。`,
+        );
+      }
     }
     const modelRef = parseModelReference(execution.model);
     if (!this.credentials) {
@@ -672,6 +872,15 @@ export class ContainerAgentRuntime implements AgentRuntime {
         upstream: execution.upstream,
         outputs: execution.outputs,
         artifactSpecs: execution.artifactSpecs,
+        returnPackage: execution.returnPackage ?? null,
+        decision: execution.decision
+          ? {
+              resultFile: `${HARNESS_WORK_DIR}/${execution.decision.resultFile}`,
+              resultSchema: execution.decision.resultSchema,
+              passBranch: execution.decision.branchMap.pass,
+              failBranch: execution.decision.branchMap.fail,
+            }
+          : null,
         task: execution.prompt,
       });
       writeFileSync(
@@ -682,7 +891,7 @@ export class ContainerAgentRuntime implements AgentRuntime {
             prompt: renderSessionBriefPrompt(brief),
             model,
             cwd: '/work',
-            timeoutMs: this.promptTimeoutMs,
+            timeoutMs: execution.timeoutMs ?? this.promptTimeoutMs,
           },
           null,
           2,
@@ -950,6 +1159,25 @@ export class ContainerAgentRuntime implements AgentRuntime {
 
 function finiteNumber(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+function formatSeconds(ms: number): string {
+  const seconds = ms / 1000;
+  return Number.isInteger(seconds) ? String(seconds) : String(Number(seconds.toFixed(2)));
+}
+
+/** Waits up to `ms` for a runtime outcome; null when it is still running. */
+function settleWithin(
+  outcome: Promise<AgentRunOutcome>,
+  ms: number,
+): Promise<AgentRunOutcome | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), ms);
+  });
+  return Promise.race([outcome, timeout]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
 }
 
 function isAuthFailure(message: string | undefined): boolean {

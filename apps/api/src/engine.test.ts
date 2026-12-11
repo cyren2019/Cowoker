@@ -28,6 +28,33 @@ const run = (pipeline: Pipeline): RunState =>
 
 const apply = (state: RunState, event: RunEvent): RunState => applyEvent(state, event);
 
+describe('node.assign', () => {
+  it('reassigns a ready human node and clears its retryable error', () => {
+    let state = run({ nodes: [node('H', 'human')] });
+    state = apply(state, ev('node.assign', { nodeId: 'H', assignee: 'member-2' }));
+
+    expect(state.nodes.H).toMatchObject({ assignee: 'member-2', status: 'ready' });
+    expect(state.nodes.H.error).toBeUndefined();
+    expect(state.nodes.H.retryable).toBeUndefined();
+  });
+
+  it('reassigns a running human node and rejects non-human or terminal nodes', () => {
+    let state = run({
+      nodes: [node('A', 'agent'), node('H', 'human'), node('R', 'human', ['A'])],
+    });
+    state = apply(state, ev('node.start', { nodeId: 'H' }));
+    state = apply(state, ev('node.assign', { nodeId: 'H', assignee: 'member-2' }));
+    expect(state.nodes.H.assignee).toBe('member-2');
+
+    expect(() =>
+      apply(state, ev('node.assign', { nodeId: 'A', assignee: 'member-2' })),
+    ).toThrow(/not a human node/);
+    expect(() =>
+      apply(state, ev('node.assign', { nodeId: 'R', assignee: 'member-2' })),
+    ).toThrow(/not ready or running/);
+  });
+});
+
 describe('run engine', () => {
   it('gates linear nodes and completes the run', () => {
     let state = run({
@@ -200,5 +227,88 @@ describe('run engine', () => {
     expect(state.nodes.A.status).toBe('ready');
     expect(state.nodes.A.retryable).toBeUndefined();
     expect(state.status).toBe('running');
+  });
+
+  describe('tool nodes with external jobs', () => {
+    const toolRun = () =>
+      run({ nodes: [node('T', 'tool'), node('B', 'agent', ['T'])] });
+
+    it('waits on an accepted job and completes when polling reports done', () => {
+      let state = toolRun();
+
+      state = apply(state, ev('node.start', { nodeId: 'T' }));
+      state = apply(state, ev('node.external', { nodeId: 'T', jobId: 'job-1' }));
+      expect(state.nodes.T.status).toBe('waiting_external');
+      expect(state.nodes.T.jobId).toBe('job-1');
+      expect(state.status).toBe('running');
+
+      state = apply(state, ev('node.done', { nodeId: 'T', result: { speed: 12 } }));
+      expect(state.nodes.T.status).toBe('done');
+      expect(state.nodes.T.jobId).toBeUndefined();
+      expect(state.nodes.T.result).toEqual({ speed: 12 });
+      expect(state.nodes.B.status).toBe('ready');
+    });
+
+    it('keeps the run running while an external job is pending', () => {
+      let state = run({ nodes: [node('T', 'tool'), node('X', 'agent')] });
+      state = apply(state, ev('node.start', { nodeId: 'T' }));
+      state = apply(state, ev('node.external', { nodeId: 'T', jobId: 'job-1' }));
+
+      // An independent failure leaves no other progress, but the pending job
+      // still counts as progress, so the run waits rather than asking for a decision.
+      state = apply(state, ev('node.start', { nodeId: 'X' }));
+      state = apply(state, ev('node.fail', { nodeId: 'X', error: 'unreachable' }));
+      expect(state.nodes.X.status).toBe('failed');
+      expect(state.status).toBe('running');
+    });
+
+    it('fails a waiting job with a readable error and retries cleanly', () => {
+      let state = toolRun();
+      state = apply(state, ev('node.start', { nodeId: 'T' }));
+      state = apply(state, ev('node.external', { nodeId: 'T', jobId: 'job-1' }));
+
+      state = apply(
+        state,
+        ev('node.fail', { nodeId: 'T', error: '外部作业超时：job-1' }),
+      );
+      expect(state.nodes.T.status).toBe('failed');
+      expect(state.nodes.T.error).toBe('外部作业超时：job-1');
+      expect(state.nodes.T.jobId).toBeUndefined();
+      expect(state.status).toBe('awaiting_decision');
+
+      state = apply(state, ev('node.retry', { nodeId: 'T' }));
+      expect(state.nodes.T.status).toBe('ready');
+      expect(state.status).toBe('running');
+    });
+
+    it('cancels a waiting external job', () => {
+      let state = toolRun();
+      state = apply(state, ev('node.start', { nodeId: 'T' }));
+      state = apply(state, ev('node.external', { nodeId: 'T', jobId: 'job-1' }));
+
+      state = apply(state, ev('node.cancel', { nodeId: 'T' }));
+      expect(state.nodes.T.status).toBe('cancelled');
+      expect(state.status).toBe('awaiting_decision');
+    });
+
+    it('clears an external job when a return resets the node', () => {
+      let state = run({
+        nodes: [node('A', 'agent'), node('T', 'tool', ['A']), node('R', 'human', ['T'])],
+      });
+      state = apply(state, ev('node.start', { nodeId: 'A' }));
+      state = apply(state, ev('node.done', { nodeId: 'A' }));
+      state = apply(state, ev('node.start', { nodeId: 'T' }));
+      state = apply(state, ev('node.external', { nodeId: 'T', jobId: 'job-1' }));
+      state = apply(state, ev('node.done', { nodeId: 'T' }));
+      state = apply(state, ev('node.start', { nodeId: 'R' }));
+      state = apply(
+        state,
+        ev('node.done', { nodeId: 'R', return: { to: 'T', reason: 'rerun' } }),
+      );
+
+      expect(state.nodes.T.status).toBe('ready');
+      expect(state.nodes.T.jobId).toBeUndefined();
+      expect(state.nodes.T.result).toBeUndefined();
+    });
   });
 });
