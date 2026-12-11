@@ -546,7 +546,9 @@ async function main() {
     const apiHealthUrl = `${apiBase}/health`;
     await stopProcess(apiChild);
     const down = await waitForHealthDown(apiHealthUrl);
-    check(down, 'API 已停止（健康检查不可达）');
+    if (!check(down, 'API 已停止（健康检查不可达）')) {
+      throw new Error('旧 API 未能在重启前停止');
+    }
     apiChild = spawnProcess(
       'api',
       'npm',

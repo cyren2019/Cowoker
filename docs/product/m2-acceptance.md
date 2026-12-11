@@ -89,14 +89,14 @@ docker rm -f cowoker-e2e-m2-pg
 最终一次 `npm run e2e:m2` 的关键输出：
 
 ```
-[e2e] 项目 581a6e54-3c23-43b7-b6ea-a3c1318bea30 / 运行 a6617f93-16fc-4a7b-b7c0-494a15c3ead2
-[e2e] 外部作业 jobId：job-2ccf5cb9-8be6-43da-9cc5-c6026abaf965
+[e2e] 项目 0c53a7d3-3b48-4613-874d-727f71d7544e / 运行 273eadf8-790f-4b70-819f-640b43310416
+[e2e] 外部作业 jobId：job-2a22065b-d467-42e4-9cad-0cebe09988c2
 PASS 工具节点进入 waiting_external（waiting_external）
 PASS API 已停止（健康检查不可达）
 PASS API 重启后健康（ok）
 PASS 重启后外部作业收敛为 done（done）
 [e2e] 外部作业产物：.../nodes/report/results/report.json
-      sha256=e0bcdf897be27b8820e9f1240e09cb5456761cbea5d16e249a83a68e49e001a7
+      sha256=ac31e0e4685f0865b0e0c2e86eb34f06982be3d0c291c2a9446651c17f050a5b
 PASS 运行轮次变为 2（2）
 PASS 独立分支核对节点保持 done
 PASS 轮次历史产物 SHA-256 与第 1 轮内容一致（d5aab6adab122107ad548cbfd74b5dd0634fc648748ac815efe0569e5b6abbe0）
@@ -108,12 +108,12 @@ M2 E2E OK
 runner 日志（节选）：
 
 ```
-POST /operations/report 202 job=job-2ccf5cb9-8be6-43da-9cc5-c6026abaf965
-GET /jobs/job-2ccf5cb9-... 200 running        # 重启前
-GET /jobs/job-2ccf5cb9-... 200 running        # 重启后恢复轮询
-job job-2ccf5cb9-... completed
-GET /jobs/job-2ccf5cb9-... 200 completed
-GET /artifacts/job-2ccf5cb9-.../report.json 200 sha256=e0bcdf89...
+POST /operations/report 202 job=job-2a22065b-d467-42e4-9cad-0cebe09988c2
+GET /jobs/job-2a22065b-... 200 running        # 重启前
+GET /jobs/job-2a22065b-... 200 running        # 重启后恢复轮询
+job job-2a22065b-... completed
+GET /jobs/job-2a22065b-... 200 completed
+GET /artifacts/job-2a22065b-.../report.json 200 sha256=ac31e0e4...
 ```
 
 ### 节点状态
@@ -156,14 +156,14 @@ GET /artifacts/job-2ccf5cb9-.../report.json 200 sha256=e0bcdf89...
 
 - `GET /runs/:id/nodes/simulate/rounds`：条目 `round=2`、`finishedRound=1`、`isTarget=true`，含同一产物清单。
 - `GET /runs/:id/nodes/simulate/return-package`：`round=2`、`finishedRound=1`、`from=review`、`to=simulate`，`artifacts` 与 `targetArtifacts` 均含 `simulation/result.md` 与上述 SHA-256。
-- 文件系统：`<DATA_DIR>/projects/581a6e54-.../nodes/simulate/.rounds/1/simulation/result.md` 存在且哈希一致；工作区根的 `simulation/result.md` 已按声明清理。
+- 文件系统：`<DATA_DIR>/projects/0c53a7d3-.../nodes/simulate/.rounds/1/simulation/result.md` 存在且哈希一致；工作区根的 `simulation/result.md` 已按声明清理。
 
 ### 产物 SHA-256
 
 | 产物 | SHA-256 | 说明 |
 |---|---|---|
 | `nodes/simulate/.rounds/1/simulation/result.md` | `d5aab6adab122107ad548cbfd74b5dd0634fc648748ac815efe0569e5b6abbe0` | 由第 1 轮写入内容独立计算，轮次历史/退回包/快照三处一致 |
-| `nodes/report/results/report.json` | `e0bcdf897be27b8820e9f1240e09cb5456761cbea5d16e249a83a68e49e001a7` | 平台落盘文件、runner 日志与节点结果一致；内容含同一 `jobId` |
+| `nodes/report/results/report.json` | `ac31e0e4685f0865b0e0c2e86eb34f06982be3d0c291c2a9446651c17f050a5b` | 平台落盘文件、runner 日志与节点结果一致；内容含同一 `jobId` |
 
 `report.json` 的 SHA-256 依赖 runner 生成的随机 `jobId`，每次运行不同；脚本以 runner 下载日志中的 `sha256=` 作为独立期望值，再与落盘文件比对。
 
