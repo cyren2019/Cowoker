@@ -108,6 +108,30 @@ create table if not exists project_nodes (
   primary key (project_id, node_id)
 );
 
+-- #19: a node removed from the draft is archived, or deferred while an active
+-- run still references its snapshot.
+create table if not exists pending_node_archives (
+  project_id text not null references projects(id) on delete cascade,
+  node_id text not null,
+  type text not null default '',
+  name text not null default '',
+  requested_by text references accounts(id),
+  reason text not null default '',
+  requested_at timestamptz not null default now(),
+  primary key (project_id, node_id)
+);
+
+create table if not exists archived_nodes (
+  project_id text not null references projects(id) on delete cascade,
+  node_id text not null,
+  type text not null default '',
+  name text not null default '',
+  dir text not null,
+  archived_by text references accounts(id),
+  archived_at timestamptz not null default now(),
+  primary key (project_id, node_id)
+);
+
 create table if not exists project_credentials (
   project_id text not null references projects(id) on delete cascade,
   provider text not null,

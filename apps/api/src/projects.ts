@@ -8,6 +8,7 @@ import {
   Injectable,
   Module,
   NotFoundException,
+  Optional,
   Param,
   Patch,
   Post,
@@ -26,6 +27,7 @@ import { AuditService } from './audit';
 import type { Account } from './auth';
 import { BranchConfigError, parseBranchNodeConfig, type BranchMap } from './branch';
 import { PG_POOL } from './db';
+import { NodeArchiveController, NodeArchiveService } from './node-archive';
 import { nodeDirectory, projectDirectory, projectSharedDirectory } from './paths';
 import { validateToolNodeBinding } from './tool-nodes';
 
@@ -177,6 +179,7 @@ export class ProjectService {
   constructor(
     @Inject(PG_POOL) private readonly pool: Pool,
     private readonly audit: AuditService,
+    @Optional() private readonly archives?: NodeArchiveService,
   ) {}
 
   async access(account: Account, projectId: string, write = false): Promise<any> {
@@ -299,11 +302,23 @@ export class ProjectService {
     projectId: string,
     body: { graph?: unknown },
   ): Promise<{ graph: Graph }> {
-    await this.access(account, projectId, true);
+    const project = await this.access(account, projectId, true);
+    const previous = (project.draft_graph ?? { nodes: [] }) as Graph;
     const graph = validateGraph(body?.graph);
 
+    // Nodes dropped from the draft release their runtime and move to the
+    // archive (§9.1). A node whose snapshot an active run still uses is only
+    // removed from the draft; its row and directory stay until that run ends.
+    const nextIds = new Set(graph.nodes.map((node) => node.id));
+    const removed = (previous.nodes ?? []).filter((node) => !nextIds.has(node.id));
+    const classification = this.archives
+      ? await this.archives.classifyRemoved(projectId, removed)
+      : { immediate: removed, pending: [] as GraphNode[] };
+    const immediateIds = classification.immediate.map((node) => node.id);
+
     // The draft graph and its node rows replace each other atomically, so a
-    // concurrent workspace read never sees a half-replaced node set.
+    // concurrent workspace read never sees a half-replaced node set. Rows of
+    // nodes still referenced by an active run are deliberately kept.
     const client = await this.pool.connect();
     try {
       await client.query('begin');
@@ -311,14 +326,41 @@ export class ProjectService {
         projectId,
         JSON.stringify(graph),
       ]);
-      await client.query('delete from project_nodes where project_id = $1', [projectId]);
+      if (immediateIds.length) {
+        await client.query(
+          'delete from project_nodes where project_id = $1 and node_id = any($2::text[])',
+          [projectId, immediateIds],
+        );
+      }
       for (const node of graph.nodes) {
         const dir = nodeDirectory(projectId, node.id);
         mkdirSync(dir, { recursive: true });
         await client.query(
-          'insert into project_nodes (project_id, node_id, type, name, dir) values ($1,$2,$3,$4,$5)',
+          `insert into project_nodes (project_id, node_id, type, name, dir)
+           values ($1,$2,$3,$4,$5)
+           on conflict (project_id, node_id) do update
+             set type = excluded.type, name = excluded.name, dir = excluded.dir`,
           [projectId, node.id, node.type, node.name ?? node.id, dir],
         );
+      }
+      if (this.archives) {
+        const pendingIds = new Set(classification.pending.map((node) => node.id));
+        for (const node of removed) {
+          await client.query(
+            `insert into pending_node_archives
+               (project_id, node_id, type, name, requested_by, reason)
+             values ($1,$2,$3,$4,$5,$6)
+             on conflict (project_id, node_id) do nothing`,
+            [
+              projectId,
+              node.id,
+              node.type,
+              node.name ?? node.id,
+              account.id,
+              pendingIds.has(node.id) ? 'active-run' : 'draft-delete',
+            ],
+          );
+        }
       }
       await client.query('commit');
     } catch (error) {
@@ -328,6 +370,13 @@ export class ProjectService {
       throw error;
     } finally {
       client.release();
+    }
+
+    if (this.archives) {
+      // The row was already committed as pending; executing now means a crash
+      // before this point leaves the archive recoverable on the next flush.
+      await this.archives.executeImmediate(projectId, classification.immediate, account);
+      await this.archives.recordPending(projectId, classification.pending, account);
     }
 
     await this.audit.record(account, 'pipeline.save', projectId, { nodes: graph.nodes.length });
@@ -430,8 +479,8 @@ export class ProjectsController {
 }
 
 @Module({
-  controllers: [ProjectsController],
-  providers: [ProjectService],
-  exports: [ProjectService],
+  controllers: [ProjectsController, NodeArchiveController],
+  providers: [ProjectService, NodeArchiveService],
+  exports: [ProjectService, NodeArchiveService],
 })
 export class ProjectsModule {}

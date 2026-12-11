@@ -104,6 +104,14 @@ export class WorkspaceService {
     }
     const project = await this.projects.access(account, projectId);
 
+    // An archived node is read-only history (§9.1): the normal node file API
+    // must not resolve it, even for an admin. Admins use the archive API.
+    const archived = await this.pool.query(
+      'select 1 from archived_nodes where project_id = $1 and node_id = $2',
+      [projectId, nodeId],
+    );
+    if (archived.rows[0]) throw new NotFoundException('节点不存在');
+
     let role: ProjectRole = 'admin';
     if (!account.isAdmin) {
       role = (await this.projects.role(account, projectId)) ?? 'member';

@@ -23,6 +23,7 @@ export type WorkspaceStopReason =
   | 'idle'
   | 'node-not-running'
   | 'run-cancelled'
+  | 'node-archived'
   | 'closed'
   | 'shutdown';
 

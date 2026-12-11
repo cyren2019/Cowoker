@@ -266,3 +266,39 @@ describe('RunCoordinator tool nodes', () => {
     expect(toolJobs.cancel).not.toHaveBeenCalled();
   });
 });
+
+describe('RunCoordinator archive integration', () => {
+  it('registers the runtime releaser and flushes pending archives on each tick', async () => {
+    const pool = { query: vi.fn(async () => ({ rows: [] })) };
+    const runs = { appendSystem: vi.fn(async () => ({})), recordUsage: vi.fn(async () => {}) };
+    const runtime: AgentRuntime = {
+      execute: vi.fn(async () => ({ ok: true as const })),
+      shutdown: vi.fn(async () => {}),
+    };
+    const archive = {
+      registerReleaser: vi.fn(),
+      flushPending: vi.fn(async () => [] as string[]),
+    };
+    const coordinator = new RunCoordinator(
+      pool as any,
+      runs as any,
+      runtime,
+      new Runner(),
+      { record: vi.fn(async () => {}) } as any,
+      undefined,
+      undefined,
+      archive as any,
+    );
+
+    expect(archive.registerReleaser).toHaveBeenCalledWith(
+      expect.objectContaining({
+        stopWorkspace: expect.any(Function),
+        cancelNodeJobs: expect.any(Function),
+      }),
+    );
+
+    await (coordinator as any).tick();
+
+    expect(archive.flushPending).toHaveBeenCalled();
+  });
+});

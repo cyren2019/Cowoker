@@ -68,6 +68,7 @@ import {
 } from './engine';
 import { errorMessage } from './errors';
 import { DATA_DIR, nodeDirectory, projectSharedDirectory } from './paths';
+import { NodeArchiveService } from './node-archive';
 import {
   ProjectService,
   ProjectsModule,
@@ -1052,6 +1053,11 @@ export class RunCoordinator implements OnApplicationBootstrap, OnModuleDestroy {
     @Optional()
     @Inject(TOOL_JOBS)
     private readonly toolJobs?: ToolJobService,
+    @Optional()
+    @Inject(WORKSPACE_CONTAINERS)
+    private readonly workspaces?: WorkspaceContainers,
+    @Optional()
+    private readonly archive?: NodeArchiveService,
   ) {
     this.executor = new AgentNodeExecutor(
       runtime,
@@ -1079,13 +1085,45 @@ export class RunCoordinator implements OnApplicationBootstrap, OnModuleDestroy {
       },
       audit,
     );
+
+    // The archive service lives in ProjectsModule to avoid importing
+    // RunsModule there; it gets its runtime releaser from this coordinator.
+    this.archive?.registerReleaser({
+      stopWorkspace: async (projectId, nodeId) => {
+        await this.workspaces?.stop(projectId, nodeId, 'node-archived');
+      },
+      cancelNodeJobs: async (projectId, nodeId) => {
+        if (!this.toolJobs) return [];
+        const { rows } = await this.pool.query(
+          `select distinct run_id from external_jobs
+            where node_id = $1 and status = 'submitted'
+              and run_id in (select id from runs where project_id = $2)`,
+          [nodeId, projectId],
+        );
+        const cancelled: string[] = [];
+        for (const row of rows) {
+          cancelled.push(...((await this.toolJobs.cancel(String(row.run_id), nodeId)) ?? []));
+        }
+        return cancelled;
+      },
+    });
   }
 
   async onApplicationBootstrap(): Promise<void> {
     await this.recover();
+    await this.flushArchives();
     this.timer = setInterval(() => {
       this.tick().catch((error) => console.error('[coordinator] tick:', error));
     }, 1200);
+  }
+
+  /** Pending archives wait for the project's active run to terminate (§9.1). */
+  private async flushArchives(): Promise<void> {
+    try {
+      await this.archive?.flushPending();
+    } catch (error) {
+      console.error('[coordinator] archive flush:', error);
+    }
   }
 
   onModuleDestroy(): void {
@@ -1348,6 +1386,8 @@ export class RunCoordinator implements OnApplicationBootstrap, OnModuleDestroy {
         this.branchInFlight.delete(key);
       }
     }
+
+    await this.flushArchives();
   }
 
   /**
