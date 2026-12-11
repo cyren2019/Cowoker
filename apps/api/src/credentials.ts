@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ForbiddenException,
   Inject,
   Injectable,
   NotFoundException,
@@ -144,13 +145,21 @@ export class ProjectCredentialsService {
     }));
   }
 
+  /** §9.2: credential writes are blocked while a project is archived. */
+  private async requireWritable(account: Account, projectId: string): Promise<void> {
+    const project: any = await this.projects.access(account, projectId, true);
+    if (project?.status && project.status !== 'active') {
+      throw new ForbiddenException('项目已归档，只读');
+    }
+  }
+
   async save(
     account: Account,
     projectId: string,
     providerInput: string,
     body: SaveCredentialBody,
   ): Promise<CredentialSummary> {
-    await this.projects.access(account, projectId, true);
+    await this.requireWritable(account, projectId);
     const provider = normalizeProvider(providerInput);
     const existing = await this.repository.find(projectId, provider);
     const { secret, format } = normalizeSecret(body, existing?.format);
@@ -186,7 +195,7 @@ export class ProjectCredentialsService {
   }
 
   async remove(account: Account, projectId: string, providerInput: string): Promise<void> {
-    await this.projects.access(account, projectId, true);
+    await this.requireWritable(account, projectId);
     const provider = normalizeProvider(providerInput);
 
     const deleted = await this.repository.remove(projectId, provider);
