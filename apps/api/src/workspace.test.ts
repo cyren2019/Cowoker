@@ -3,10 +3,31 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Account } from './auth';
-import { nodeDirectory, projectSharedDirectory } from './paths';
+import { DATA_DIR, nodeDirectory, projectSharedDirectory } from './paths';
 import type { Graph } from './projects';
 import type { WorkspaceContainers } from './workspace-runtime';
 import { WorkspaceService, parseWorkspaceUri } from './workspace';
+
+// Isolate the workspace paths from other test files: `runs-workspace.test.ts`
+// uses the default DATA_DIR and removes `projects/p1`, which otherwise races
+// with this file's `mkdirSync` on Windows.
+vi.mock('./paths', async () => {
+  const fs = await import('node:fs');
+  const osModule = await import('node:os');
+  const pathModule = await import('node:path');
+  const root = fs.mkdtempSync(pathModule.join(osModule.tmpdir(), 'cowoker-ws-service-paths-'));
+  return {
+    DATA_DIR: root,
+    PLUGINS_DIR: pathModule.join(root, 'plugins'),
+    projectDirectory: (projectId: string) => pathModule.join(root, projectId),
+    nodeDirectory: (projectId: string, nodeId: string) =>
+      pathModule.join(root, projectId, nodeId),
+    projectSharedDirectory: (projectId: string) =>
+      pathModule.join(root, projectId, 'shared'),
+    projectMetadataDirectory: (projectId: string) =>
+      pathModule.join(root, projectId, '.cowoker'),
+  };
+});
 
 const account = (id: string, isAdmin = false): Account => ({
   id,
@@ -110,6 +131,7 @@ const roots: string[] = [];
 
 afterEach(() => {
   while (roots.length) rmSync(roots.pop()!, { recursive: true, force: true });
+  rmSync(DATA_DIR, { recursive: true, force: true });
 });
 
 function setup(
