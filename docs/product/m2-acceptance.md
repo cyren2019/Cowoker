@@ -2,7 +2,7 @@
 
 M2 的出口标准：v1 验收脚本 §11 的第 1–8 步通过；外部作业在编排器重启后仍能收敛（[实施计划](v1-implementation-plan.md) §3）。本表把 [issue #22](https://github.com/cyren2019/Cowoker/issues/22) 的检查项映射到可执行证据。自动化的 `npm run e2e:m2` 实际覆盖第 4–8 步与外部作业收敛；第 1–3 步所需的角色卡/插件/成员授予由脚本预置（系统区 UI 在 M3，差异见下一节）。第 9–10 步（看板/审计/节点删除）不属于 M2：看板在 M4，节点删除与项目生命周期已由 #19 的测试覆盖。
 
-当前状态（2026-12-11）：fake harness 环境 `npm run e2e:m2` 实际运行通过（`M2 E2E OK`，88 PASS / 0 FAIL）；`npm run check` 通过（API 501 个测试 + harness 契约测试）；`npm --workspace @cowoker/web run build` 与 `npm run runner:test` 通过。
+当前状态（2026-12-11）：fake harness 环境 `npm run e2e:m2` 实际运行通过（`M2 E2E OK`，88 PASS / 0 FAIL）；`npm run check` 通过（API 502 个测试 + harness 契约测试）；`npm --workspace @cowoker/web run build` 与 `npm run runner:test` 通过。
 
 ## 环境
 

@@ -661,9 +661,9 @@ export class ProjectService {
 
   private async unfinishedHumanNodes(project: any, accountId: string): Promise<string[]> {
     const unfinished = new Set<string>();
-    // A node in an active run is evaluated from the run's effective state: a
-    // takeover or reassignment there supersedes the draft assignment.
-    const activeNodeIds = new Set<string>();
+    // A takeover or reassignment in an active run supersedes the draft
+    // assignment for that node; other draft assignments still count.
+    const superseded = new Set<string>();
     const { rows } = await this.pool.query(
       "select state, pipeline from runs where project_id = $1 and status in ('running','paused','awaiting_decision')",
       [project.id],
@@ -673,16 +673,18 @@ export class ProjectService {
         const nodeState = run.state?.nodes?.[node.id];
         const type = nodeState?.type ?? node.type;
         if (type !== 'human') continue;
-        activeNodeIds.add(node.id);
         const assignee = nodeState?.assignee ?? node.assigneeId;
-        if (assignee !== accountId) continue;
+        if (assignee !== accountId) {
+          superseded.add(node.id);
+          continue;
+        }
         const status = nodeState?.status;
         if (status === 'done' || status === 'skipped' || status === 'cancelled') continue;
         unfinished.add(node.id);
       }
     }
     for (const node of project.draft_graph?.nodes ?? []) {
-      if (activeNodeIds.has(node.id)) continue;
+      if (superseded.has(node.id)) continue;
       if (node.type === 'human' && node.assigneeId === accountId) unfinished.add(node.id);
     }
     return [...unfinished].sort((a, b) => a.localeCompare(b));

@@ -763,6 +763,31 @@ describe('project lifecycle', () => {
       expect(db.members.some((item) => item.account_id === 'member')).toBe(false);
     });
 
+    it('still blocks when the draft assignment is unchanged even if this run finished the node', async () => {
+      const db = blankDb();
+      const draft = {
+        nodes: [
+          { id: 'H', type: 'human', deps: [], branches: [], assigneeId: 'member' },
+        ],
+      };
+      addProject(db, { id: 'p1', status: 'active', draft_graph: structuredClone(draft) });
+      db.members.push({ project_id: 'p1', account_id: 'owner', role: 'owner' });
+      db.members.push({ project_id: 'p1', account_id: 'member', role: 'member' });
+      db.runs.push({
+        id: 'run-live',
+        project_id: 'p1',
+        status: 'running',
+        state: {
+          status: 'running',
+          nodes: { H: { id: 'H', type: 'human', status: 'done', assignee: 'member' } },
+        },
+        pipeline: structuredClone(draft),
+      });
+      const { service } = await setup(db);
+
+      await expect(service.removeMember(owner, 'p1', 'member')).rejects.toThrow(/H/);
+    });
+
     it('does not count terminal human nodes as unfinished', async () => {
       const db = blankDb();
       addProject(db, {
