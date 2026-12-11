@@ -16,7 +16,7 @@
 
 端到端冒烟：`npm run smoke`，默认打 `http://127.0.0.1:3001/api`，可用 `API_BASE` 覆盖。
 
-M2 验收：`npm run e2e:m2`（需要 `DATABASE_URL` 与 `ADMIN_PASSWORD`；脚本自带临时 API 与示例 runner，覆盖 §11 第 1–8 步与外部作业跨重启收敛）。证据与已知限制见 [M2 出口检查表](docs/product/m2-acceptance.md)。
+M2 验收：`npm run e2e:m2`（需要 `DATABASE_URL` 与 `ADMIN_PASSWORD`；脚本自带临时 API 与示例 runner，覆盖 §11 第 4–8 步与外部作业跨重启收敛，第 1–3 步所需的角色卡/插件/成员授予由脚本预置）。证据与已知限制见 [M2 出口检查表](docs/product/m2-acceptance.md)。
 
 ## Gotchas
 

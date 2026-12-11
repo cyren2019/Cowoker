@@ -2,7 +2,7 @@
 
 M2 的出口标准：v1 验收脚本 §11 的第 1–8 步通过；外部作业在编排器重启后仍能收敛（[实施计划](v1-implementation-plan.md) §3）。本表把 [issue #22](https://github.com/cyren2019/Cowoker/issues/22) 的检查项映射到可执行证据。自动化的 `npm run e2e:m2` 实际覆盖第 4–8 步与外部作业收敛；第 1–3 步所需的角色卡/插件/成员授予由脚本预置（系统区 UI 在 M3，差异见下一节）。第 9–10 步（看板/审计/节点删除）不属于 M2：看板在 M4，节点删除与项目生命周期已由 #19 的测试覆盖。
 
-当前状态（2026-12-11）：fake harness 环境 `npm run e2e:m2` 实际运行通过（`M2 E2E OK`，85 PASS / 0 FAIL）；同一轮 `npm run smoke` 通过（`SMOKE OK`，52 PASS / 0 FAIL）；`npm run check` 通过（API 485 个测试 + harness 契约测试）。
+当前状态（2026-12-11）：fake harness 环境 `npm run e2e:m2` 实际运行通过（`M2 E2E OK`，88 PASS / 0 FAIL）；`npm run check` 通过（API 501 个测试 + harness 契约测试）；`npm --workspace @cowoker/web run build` 与 `npm run runner:test` 通过。
 
 ## 环境
 
@@ -47,7 +47,7 @@ M2 的出口标准：v1 验收脚本 §11 的第 1–8 步通过；外部作业�
   - 观测：工具节点 `ready → running → waiting_external`（runner 返回 `202 + jobId`）；此时 `taskkill /T /F` 结束 API 进程树，健康检查不可达；随后用同一 `DATABASE_URL` / `DATA_DIR` / `PLUGINS_DIR` / 端口重启 API，健康恢复后平台继续 `GET /jobs/{jobId}` 轮询，节点 `done`。
   - 证据：`PASS 工具节点进入 waiting_external`、`PASS API 已停止（健康检查不可达）`、`PASS API 重启后健康（ok）`、`PASS 重启后外部作业收敛为 done（done）`、`PASS 产物 results/report.json 已落盘`、`PASS 产物 SHA-256 与 runner 一致`、`PASS 节点结果与产物中的 jobId 一致`。
 - [x] **证据写入检查表；`npm run check` 与 fake 冒烟通过**
-  - `npm run e2e:m2`：`M2 E2E OK`（85 PASS / 0 FAIL）。
+  - `npm run e2e:m2`：`M2 E2E OK`（88 PASS / 0 FAIL）。
   - `npm run smoke`（同一临时 API）：`SMOKE OK`（52 PASS / 0 FAIL）。
   - `npm run check`：类型检查（api + web）+ API 485 tests + harness 契约测试，全部通过。
 
@@ -89,16 +89,18 @@ docker rm -f cowoker-e2e-m2-pg
 最终一次 `npm run e2e:m2` 的关键输出：
 
 ```
-[e2e] 项目 0c53a7d3-3b48-4613-874d-727f71d7544e / 运行 273eadf8-790f-4b70-819f-640b43310416
-[e2e] 外部作业 jobId：job-2a22065b-d467-42e4-9cad-0cebe09988c2
+[e2e] 项目 da1d5ecc-c2ce-4886-aae1-7bf6b2883232 / 运行 c02667d7-eaf4-4d4b-9d17-79ca4c1f9161
+[e2e] 外部作业 jobId：job-4bbc266d-bce0-4fd4-9913-0b20e68a0de3
+PASS 准备节点生成 §11 第 4 步的 case-matrix.yaml（fake 占位）
 PASS 工具节点进入 waiting_external（waiting_external）
 PASS API 已停止（健康检查不可达）
 PASS API 重启后健康（ok）
 PASS 重启后外部作业收敛为 done（done）
 [e2e] 外部作业产物：.../nodes/report/results/report.json
-      sha256=ac31e0e4685f0865b0e0c2e86eb34f06982be3d0c291c2a9446651c17f050a5b
+      sha256=d4e4532bb3b396bcd05402167fa1dd7a1edcbcb0023a1d46550570804c1e436f
 PASS 运行轮次变为 2（2）
 PASS 独立分支核对节点保持 done
+PASS 快照标记归属本运行，后续运行同轮次不会覆盖
 PASS 轮次历史产物 SHA-256 与第 1 轮内容一致（d5aab6adab122107ad548cbfd74b5dd0634fc648748ac815efe0569e5b6abbe0）
 PASS 退回包注入目标节点第 1 轮产物
 PASS 运行完成（completed）
@@ -108,12 +110,12 @@ M2 E2E OK
 runner 日志（节选）：
 
 ```
-POST /operations/report 202 job=job-2a22065b-d467-42e4-9cad-0cebe09988c2
-GET /jobs/job-2a22065b-... 200 running        # 重启前
-GET /jobs/job-2a22065b-... 200 running        # 重启后恢复轮询
-job job-2a22065b-... completed
-GET /jobs/job-2a22065b-... 200 completed
-GET /artifacts/job-2a22065b-.../report.json 200 sha256=ac31e0e4...
+POST /operations/report 202 job=job-4bbc266d-bce0-4fd4-9913-0b20e68a0de3
+GET /jobs/job-4bbc266d-... 200 running        # 重启前
+GET /jobs/job-4bbc266d-... 200 running        # 重启后恢复轮询
+job job-4bbc266d-... completed
+GET /jobs/job-4bbc266d-... 200 completed
+GET /artifacts/job-4bbc266d-.../report.json 200 sha256=d4e4532b...
 ```
 
 ### 节点状态
@@ -156,22 +158,23 @@ GET /artifacts/job-2a22065b-.../report.json 200 sha256=ac31e0e4...
 
 - `GET /runs/:id/nodes/simulate/rounds`：条目 `round=2`、`finishedRound=1`、`isTarget=true`，含同一产物清单。
 - `GET /runs/:id/nodes/simulate/return-package`：`round=2`、`finishedRound=1`、`from=review`、`to=simulate`，`artifacts` 与 `targetArtifacts` 均含 `simulation/result.md` 与上述 SHA-256。
-- 文件系统：`<DATA_DIR>/projects/0c53a7d3-.../nodes/simulate/.rounds/1/simulation/result.md` 存在且哈希一致；工作区根的 `simulation/result.md` 已按声明清理。
+- 文件系统：`<DATA_DIR>/projects/0c53a7d3-.../nodes/simulate/.rounds/1/simulation/result.md` 存在且哈希一致；工作区根的 `simulation/result.md` 已按声明清理。快照目录含 `.snapshot-run` 标记，记录归属本次运行。
+- 快照按运行隔离：`.rounds/{round}` 留给该轮次的第一个快照；若同轮次已有其他运行的快照，本运行归档到 `.rounds/{round}/{runId}`，绝不覆盖旧快照（回归测试覆盖两次运行同轮次）。
 
 ### 产物 SHA-256
 
 | 产物 | SHA-256 | 说明 |
 |---|---|---|
 | `nodes/simulate/.rounds/1/simulation/result.md` | `d5aab6adab122107ad548cbfd74b5dd0634fc648748ac815efe0569e5b6abbe0` | 由第 1 轮写入内容独立计算，轮次历史/退回包/快照三处一致 |
-| `nodes/report/results/report.json` | `ac31e0e4685f0865b0e0c2e86eb34f06982be3d0c291c2a9446651c17f050a5b` | 平台落盘文件、runner 日志与节点结果一致；内容含同一 `jobId` |
+| `nodes/report/results/report.json` | `d4e4532bb3b396bcd05402167fa1dd7a1edcbcb0023a1d46550570804c1e436f` | 平台落盘文件、runner 日志与节点结果一致；内容含同一 `jobId` |
 
 `report.json` 的 SHA-256 依赖 runner 生成的随机 `jobId`，每次运行不同；脚本以 runner 下载日志中的 `sha256=` 作为独立期望值，再与落盘文件比对。
 
 ## 已知限制
 
-- **fake harness 映射**：智能体节点只写 `agent-output.md`。规格 §11 第 4 步的 `case-matrix.yaml` 需要真实 harness；本验收用兼容 glob，不声称产生了该文件。真实 pi 的 agent → 人工 → agent 链路由 [M1 验收](m1-acceptance.md) 的 `npm run e2e:real` 覆盖。
+- **fake harness 映射**：智能体节点写 `agent-output.md`；对声明中没有通配符的字面路径（如 §11 第 4 步的 `case-matrix.yaml`），fake 运行器再写一个确定性占位文件 `# fake artifact: <glob>`，因此本验收可以断言该文件存在。占位内容不代表真实 harness 产出；真实 pi 的 agent → 人工 → agent 链路由 [M1 验收](m1-acceptance.md) 的 `npm run e2e:real` 覆盖。通配符产物仍需真实 harness。
 - **系统区未覆盖**：角色卡/插件/成员的预置走脚本与种子，不是 §11 第 1–3 步的系统区 UI；harness 注册、模型密钥、三个实际工具插件、工作区预设在 M3。
 - **只重启 API，不重启 runner**：示例 runner 的作业只在内存中，重启 runner 会丢失作业；生产 runner 需要持久化。平台侧已验证 `external_jobs` 表恢复轮询。
-- **裁决/接管/运行控制 UI**：本脚本不触发 `awaiting_decision` 或接管；这些行为由 #17/#18 的单测与 UI 覆盖，不在本验收路径中。
+- **裁决/接管/运行控制 UI**：本脚本不触发 `awaiting_decision` 或接管；这些行为由 #17/#18 的单测与 UI 覆盖，不在本验收路径中。运行结束后的“永久改为人工节点”与运行中转派由单元测试和 UI 覆盖，同样不在本脚本路径中。
 - **开发启动方式**：API 以 `ts-node` dev 启动，不是生产容器；容器化部署与端到端真实验收属于 M5。
 - 本脚本需要可连接的 Postgres；它不会自动启动数据库。CI/本地按上方命令先起临时 Postgres，跑完删除。
