@@ -3,6 +3,9 @@ import path from 'node:path';
 /** Root of all project/node directories inside the API process. */
 export const DATA_DIR = process.env.DATA_DIR ?? path.join(process.cwd(), 'data');
 
+/** Tool plugin manifests, loaded once when the API starts (§10.2). */
+export const PLUGINS_DIR = process.env.PLUGINS_DIR ?? path.join(DATA_DIR, 'plugins');
+
 export function projectDirectory(projectId: string, dataDir = DATA_DIR): string {
   return path.join(dataDir, 'projects', projectId);
 }

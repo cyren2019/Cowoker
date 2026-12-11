@@ -5,6 +5,7 @@ import { AuthGuard, AuthModule } from './auth';
 import { ProjectCredentialsModule } from './credentials.module';
 import { DatabaseModule } from './db';
 import { HealthController } from './health';
+import { PluginsModule } from './plugins.module';
 import { ProjectsModule } from './projects';
 import { RoleCardsModule } from './role-cards';
 import { RunsModule } from './runs';
@@ -18,6 +19,7 @@ import { WorkspaceModule } from './workspace';
     AuthModule,
     ProjectsModule,
     ProjectCredentialsModule,
+    PluginsModule,
     RoleCardsModule,
     SharedModule,
     RunsModule,
