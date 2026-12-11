@@ -48,6 +48,7 @@ import {
   HARNESS_WORK_DIR,
   MASKED_CONTEXT_FILES,
   renderSessionBriefPrompt,
+  type BriefReturnPackage,
 } from './session-brief';
 
 /** A directory an agent may read as an input: an upstream node's private directory. */
@@ -110,6 +111,8 @@ export interface AgentExecution {
   timeoutMs?: number;
   /** Present when this execution judges a branch instead of doing node work. */
   decision?: DecisionExecutionConfig;
+  /** Previous-round context when this node was reset by a return (ticket #16). */
+  returnPackage?: BriefReturnPackage | null;
 }
 
 export interface AgentUsage {
@@ -856,6 +859,7 @@ export class ContainerAgentRuntime implements AgentRuntime {
         upstream: execution.upstream,
         outputs: execution.outputs,
         artifactSpecs: execution.artifactSpecs,
+        returnPackage: execution.returnPackage ?? null,
         decision: execution.decision
           ? {
               resultFile: `${HARNESS_WORK_DIR}/${execution.decision.resultFile}`,

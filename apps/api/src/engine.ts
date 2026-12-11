@@ -22,6 +22,8 @@ export interface PipelineNode {
   type: string;
   deps?: string[];
   branches?: string[];
+  /** Per-node return budget; defaults to RETURN_BUDGET_LIMIT or 3. */
+  returnLimit?: number;
   [key: string]: unknown;
 }
 
@@ -163,7 +165,8 @@ function childrenMap(state: RunState): Map<string, string[]> {
   return children;
 }
 
-function descendantsOf(state: RunState, nodeId: string): Set<string> {
+/** The node itself and every downstream node; a return resets this set. */
+export function descendantsOf(state: RunState, nodeId: string): Set<string> {
   const children = childrenMap(state);
   const seen = new Set<string>([nodeId]);
   const stack = [nodeId];
@@ -179,7 +182,8 @@ function descendantsOf(state: RunState, nodeId: string): Set<string> {
   return seen;
 }
 
-function ancestorsOf(state: RunState, nodeId: string): Set<string> {
+/** Every transitive dependency of the node, excluding the node itself. */
+export function ancestorsOf(state: RunState, nodeId: string): Set<string> {
   const seen = new Set<string>();
   const stack = [...state.nodes[nodeId].deps];
   while (stack.length) {
@@ -438,6 +442,27 @@ function mutate(state: RunState, event: RunEvent): void {
   }
 }
 
+const DEFAULT_RETURN_LIMIT = 3;
+
+/**
+ * Node override wins, then RETURN_BUDGET_LIMIT, then the v1 default of 3.
+ * A malformed node value is an engine error, not a silent fallback.
+ */
+function returnLimitFor(node: PipelineNode): number {
+  if (node.returnLimit !== undefined) {
+    ensure(
+      typeof node.returnLimit === 'number' &&
+        Number.isInteger(node.returnLimit) &&
+        node.returnLimit > 0,
+      `node ${node.id} has invalid returnLimit`,
+    );
+    return node.returnLimit;
+  }
+  const env = Number(process.env.RETURN_BUDGET_LIMIT);
+  if (Number.isInteger(env) && env > 0) return env;
+  return DEFAULT_RETURN_LIMIT;
+}
+
 export function createRun({
   runId,
   projectId,
@@ -449,6 +474,8 @@ export function createRun({
 }): RunState {
   const index = buildIndex(pipeline);
   const nodes: Record<string, NodeState> = {};
+  const returnBudget: Record<string, ReturnBudget> = {};
+  const pipelineNodes = new Map(pipeline.nodes.map((node) => [node.id, node]));
 
   for (const node of index.values()) {
     nodes[node.id] = {
@@ -461,6 +488,10 @@ export function createRun({
       round: 1,
       selected: null,
     };
+    returnBudget[node.id] = {
+      count: 0,
+      limit: returnLimitFor(pipelineNodes.get(node.id)!),
+    };
   }
 
   const state: RunState = {
@@ -469,7 +500,7 @@ export function createRun({
     status: 'running',
     round: 1,
     nodes,
-    returnBudget: {},
+    returnBudget,
     returns: [],
     pendingReturn: null,
     appliedEvents: [],

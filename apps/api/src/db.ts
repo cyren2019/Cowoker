@@ -185,6 +185,22 @@ create table if not exists usage_records (
 create index if not exists usage_records_run_node
   on usage_records(run_id, node_id, created_at);
 
+-- #16: one row per returned round. "package" is the return package (from/to,
+-- finished round, per-node artifact manifests and target memory).
+create table if not exists run_rounds (
+  run_id text not null references runs(id) on delete cascade,
+  round integer not null,
+  finished_round integer not null,
+  from_node text not null,
+  to_node text not null,
+  reason text not null default '',
+  package jsonb not null default '{}'::jsonb,
+  created_at timestamptz not null default now(),
+  primary key (run_id, round)
+);
+
+create index if not exists run_rounds_run on run_rounds(run_id, round);
+
 create table if not exists audit_records (
   id bigserial primary key,
   actor_id text,
