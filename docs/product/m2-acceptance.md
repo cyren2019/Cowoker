@@ -89,15 +89,15 @@ docker rm -f cowoker-e2e-m2-pg
 最终一次 `npm run e2e:m2` 的关键输出：
 
 ```
-[e2e] 项目 da1d5ecc-c2ce-4886-aae1-7bf6b2883232 / 运行 c02667d7-eaf4-4d4b-9d17-79ca4c1f9161
-[e2e] 外部作业 jobId：job-4bbc266d-bce0-4fd4-9913-0b20e68a0de3
+[e2e] 项目 8efaf91c-2567-4e33-adb6-c7f138fe6124 / 运行 79b6f53c-b7a6-419b-8f70-996a4a7bb952
+[e2e] 外部作业 jobId：job-305edebc-0258-46ed-a7e4-53f94a57dbd2
 PASS 准备节点生成 §11 第 4 步的 case-matrix.yaml（fake 占位）
 PASS 工具节点进入 waiting_external（waiting_external）
 PASS API 已停止（健康检查不可达）
 PASS API 重启后健康（ok）
 PASS 重启后外部作业收敛为 done（done）
 [e2e] 外部作业产物：.../nodes/report/results/report.json
-      sha256=d4e4532bb3b396bcd05402167fa1dd7a1edcbcb0023a1d46550570804c1e436f
+      sha256=33728cf554c933277f7cc47180937adf46a98a9345b595ffc74a70249938db4a
 PASS 运行轮次变为 2（2）
 PASS 独立分支核对节点保持 done
 PASS 快照标记归属本运行，后续运行同轮次不会覆盖
@@ -110,11 +110,11 @@ M2 E2E OK
 runner 日志（节选）：
 
 ```
-POST /operations/report 202 job=job-4bbc266d-bce0-4fd4-9913-0b20e68a0de3
-GET /jobs/job-4bbc266d-... 200 running        # 重启前
-GET /jobs/job-4bbc266d-... 200 running        # 重启后恢复轮询
-job job-4bbc266d-... completed
-GET /jobs/job-4bbc266d-... 200 completed
+POST /operations/report 202 job=job-305edebc-0258-46ed-a7e4-53f94a57dbd2
+GET /jobs/job-305edebc-... 200 running        # 重启前
+GET /jobs/job-305edebc-... 200 running        # 重启后恢复轮询
+job job-305edebc-... completed
+GET /jobs/job-305edebc-... 200 completed
 GET /artifacts/job-4bbc266d-.../report.json 200 sha256=d4e4532b...
 ```
 
@@ -166,7 +166,7 @@ GET /artifacts/job-4bbc266d-.../report.json 200 sha256=d4e4532b...
 | 产物 | SHA-256 | 说明 |
 |---|---|---|
 | `nodes/simulate/.rounds/1/simulation/result.md` | `d5aab6adab122107ad548cbfd74b5dd0634fc648748ac815efe0569e5b6abbe0` | 由第 1 轮写入内容独立计算，轮次历史/退回包/快照三处一致 |
-| `nodes/report/results/report.json` | `d4e4532bb3b396bcd05402167fa1dd7a1edcbcb0023a1d46550570804c1e436f` | 平台落盘文件、runner 日志与节点结果一致；内容含同一 `jobId` |
+| `nodes/report/results/report.json` | `33728cf554c933277f7cc47180937adf46a98a9345b595ffc74a70249938db4a` | 平台落盘文件、runner 日志与节点结果一致；内容含同一 `jobId` |
 
 `report.json` 的 SHA-256 依赖 runner 生成的随机 `jobId`，每次运行不同；脚本以 runner 下载日志中的 `sha256=` 作为独立期望值，再与落盘文件比对。
 
