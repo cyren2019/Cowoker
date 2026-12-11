@@ -1,4 +1,3 @@
-#!/usr/bin/env node
 /**
  * 外部 HTTP runner 示例 —— 实现 Cowoker 工具插件 manifest 的 HTTP 执行器契约。
  *
