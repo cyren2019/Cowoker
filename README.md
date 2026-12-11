@@ -2,7 +2,7 @@
 
 面向工控研发团队的本地部署协作平台。项目是一条版本化流水线，节点是工作项；人工节点与智能体节点通过节点私有目录中的交付物交接。
 
-当前仓库处于 **M2（闭环与工具）**：在 M1 的骨架与最小闭环之上，已打通退回/轮次/退回包、等待裁决与加轮/接管/终止、运行控制 UI、工具节点（subprocess/HTTP、异步作业与跨 API 重启恢复）、判断分支、节点删除归档与项目生命周期，以及 Windows 外部 HTTP runner 示例。v1 验收脚本 §11 第 1–8 步由 `npm run e2e:m2` 自动验证（见 [M2 出口检查表](docs/product/m2-acceptance.md)）。系统区与完整权限矩阵在 M3，看板/记忆/通知在 M4。
+当前仓库处于 **M2（闭环与工具）**：在 M1 的骨架与最小闭环之上，已打通退回/轮次/退回包、等待裁决与加轮/接管/终止、运行控制 UI、工具节点（subprocess/HTTP、异步作业与跨 API 重启恢复）、判断分支、节点删除归档与项目生命周期，以及 Windows 外部 HTTP runner 示例。v1 验收脚本 §11 第 4–8 步与“外部作业跨重启收敛”由 `npm run e2e:m2` 自动验证；第 1–3 步所需的角色卡/插件/成员授予按脚本策略预置（系统区 UI 在 M3，见 [M2 出口检查表](docs/product/m2-acceptance.md)）。看板/记忆/通知在 M4。
 
 - 设计文档：[v1 规格](docs/product/v1-spec.md) · [实施计划](docs/product/v1-implementation-plan.md) · [M1 出口检查表](docs/product/m1-acceptance.md) · [M2 出口检查表](docs/product/m2-acceptance.md) · [术语表](GLOSSARY.md)
 - 关键决策：[ADR](docs/adr/)
@@ -169,7 +169,7 @@ MEMBER_PASSWORD=<至少 8 位> npm run member:create -- e2e-peer
 
 ## M2 验收
 
-[M2 出口检查表](docs/product/m2-acceptance.md) 把 v1 验收脚本 §11 第 1–8 步与“外部作业跨重启收敛”映射到可执行证据。脚本自带 API 与示例 HTTP runner，只需要一个可连接的 Postgres：
+[M2 出口检查表](docs/product/m2-acceptance.md) 把 v1 验收脚本 §11 第 4–8 步与“外部作业跨重启收敛”映射到可执行证据；第 1–3 步所需的角色卡/插件/成员授予由脚本预置（系统区 UI 在 M3）。脚本自带 API 与示例 HTTP runner，只需要一个可连接的 Postgres：
 
 ```bash
 DATABASE_URL=postgres://cowoker:<密码>@127.0.0.1:5433/cowoker \
@@ -191,7 +191,7 @@ spikes          M0 技术验证（ACP、code-server、状态机、插件执行�
 scripts         端到端冒烟、真实模式验收与恢复脚本（lib/ 为共享客户端）
 ```
 
-## M1 已完成 / 待续
+## 已完成 / 待续
 
 已完成：
 
