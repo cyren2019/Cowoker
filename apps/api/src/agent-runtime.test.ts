@@ -681,6 +681,51 @@ describe('ContainerAgentRuntime', () => {
     expect(existsSync(path.join(runner.mountSource(runner.specs[0], '/agent')))).toBe(false);
   });
 
+  it('writes an imported pi models.json credential for a custom provider', async () => {
+    const runner = new FakeContainerRunner();
+    const models = {
+      providers: {
+        tokenplus: {
+          baseUrl: 'https://gateway.example.test/v1',
+          api: 'openai-completions',
+          apiKey: 'sk-test-key',
+          authHeader: true,
+          models: [{ id: 'hy4.1-flash', name: 'hy4.1-flash' }],
+        },
+      },
+    };
+    let writtenModels = '';
+    let wroteAuth = true;
+    runner.waitImpl = async (id) => {
+      const agentDir = runner.mountSource(runner.specFor(id), '/agent');
+      writtenModels = readFileSync(path.join(agentDir, 'models.json'), 'utf8');
+      wroteAuth = existsSync(path.join(agentDir, 'auth.json'));
+      runner.writeResult(id, { ok: true, stopReason: 'end_turn', sessionId: 'session-custom' });
+      return { exitCode: 0 };
+    };
+    const runtime = runtimeWith(runner, {
+      credentials: credentialResolver({
+        provider: 'tokenplus',
+        format: 'auth_json',
+        secret: JSON.stringify(models),
+      }),
+    });
+
+    const outcome = await runtime.execute(
+      execution({
+        model: 'tokenplus/hy4.1-flash',
+        roleCard: {
+          ...roleCard,
+          agentProfile: { ...roleCard.agentProfile, model: 'tokenplus/hy4.1-flash' },
+        },
+      }),
+    );
+
+    if (!outcome.ok) throw new Error(outcome.error);
+    expect(JSON.parse(writtenModels)).toEqual(models);
+    expect(wroteAuth).toBe(false);
+  });
+
   it('reports a missing model credential before starting a container', async () => {
     const runner = new FakeContainerRunner();
     const runtime = runtimeWith(runner, { credentials: credentialResolver(null) });

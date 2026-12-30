@@ -88,4 +88,4 @@ npm test                 # 或从仓库根目录：npm run test:harness
 COWOKER_SESSION_DIR=/tmp/session COWOKER_ADAPTER_PATH=/path/to/fake-adapter.mjs node src/session-runner.mjs
 ```
 
-真实运行需要项目配置对应 provider 的凭据；DeepSeek 用 `api_key` 格式，其他 provider 可用 `auth_json`。
+真实运行需要项目配置对应 provider 的凭据；内置 DeepSeek/OpenAI 可用 `api_key` 格式，其他 provider 可粘贴 `auth.json`，或粘贴含 `providers` 的完整 pi `models.json` 来配置自定义端点和模型。

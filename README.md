@@ -53,7 +53,7 @@ DATA_HOST_DIR=/var/lib/docker/volumes/infra_cowoker-data/_data
 项目负责人/管理员在项目设置中填写模型凭据。角色卡的 `agentProfile.model` 用 pi 的 `provider/model` 格式（如 `deepseek/deepseek-flash`），provider 前缀决定使用哪条项目凭据：
 
 - `api_key`：平台内置 `deepseek`、`openai` 的接入配置，生成临时 `models.json`。
-- `auth_json`：原样写入临时 `auth.json`，用于其他 provider。
+- `auth_json`：JSON 对象。顶层含 pi `models.json` 的 `providers` 配置时写入临时 `models.json`，可配置自定义 OpenAI 兼容端点的 `baseUrl`、API key 与模型列表；其他对象原样写入临时 `auth.json`。
 
 内置接入暂不带模型单价，因此 usage 始终记录 token，成本只在适配器上报时记录（当前可能为空或 0）。
 

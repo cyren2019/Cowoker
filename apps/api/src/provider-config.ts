@@ -2,9 +2,10 @@
  * pi agent configuration built from a project credential (ADR-0011).
  *
  * `api_key` credentials are expanded into a `models.json` provider entry for
- * providers the platform knows how to reach; `auth_json` credentials are
- * written to `auth.json` unchanged, for providers whose pi configuration the
- * operator already maintains.
+ * providers the platform knows how to reach. `auth_json` credentials are
+ * written to `auth.json` unchanged, unless the JSON is a pi `models.json`
+ * document (top-level `providers`), which is written to `models.json` so
+ * operators can configure custom OpenAI-compatible endpoints.
  */
 
 import type { ResolvedCredential } from './credentials';
@@ -25,9 +26,9 @@ export interface ModelReference {
 }
 
 export interface PiAgentConfig {
-  /** Contents for `auth.json` (auth_json credentials only). */
+  /** Contents for `auth.json` (auth_json credentials that are auth JSON). */
   auth?: unknown;
-  /** Contents for `models.json` (api_key credentials only). */
+  /** Contents for `models.json` (built-in connectors or imported models JSON). */
   models?: Record<string, unknown>;
   settings: Record<string, unknown>;
 }
@@ -79,6 +80,44 @@ export interface BuildPiAgentConfigInput {
   credential: ResolvedProjectCredential;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isModelsJson(
+  value: unknown,
+): value is Record<string, unknown> & { providers: Record<string, unknown> } {
+  if (!isRecord(value) || !isRecord(value.providers)) return false;
+  return Object.values(value.providers).some(
+    (provider) =>
+      isRecord(provider) &&
+      (Array.isArray(provider.models) ||
+        'baseUrl' in provider ||
+        'apiKey' in provider ||
+        'api' in provider),
+  );
+}
+
+function validateModelsJson(
+  models: Record<string, unknown> & { providers: Record<string, unknown> },
+  model: ModelReference,
+): void {
+  const provider = models.providers[model.provider];
+  if (!isRecord(provider)) {
+    throw new HarnessConfigError(
+      `models.json 中缺少与凭据 provider「${model.provider}」匹配的 providers 条目。`,
+    );
+  }
+  if (
+    Array.isArray(provider.models) &&
+    !provider.models.some((entry) => isRecord(entry) && entry.id === model.modelId)
+  ) {
+    throw new HarnessConfigError(
+      `models.json 中 provider「${model.provider}」的 models 不包含模型「${model.modelId}」。`,
+    );
+  }
+}
+
 export function buildPiAgentConfig({
   model,
   credential,
@@ -95,20 +134,25 @@ export function buildPiAgentConfig({
   };
 
   if (credential.format === 'auth_json') {
-    let auth: unknown;
+    let parsed: unknown;
     try {
-      auth = JSON.parse(credential.secret);
+      parsed = JSON.parse(credential.secret);
     } catch {
-      throw new HarnessConfigError('auth_json 凭据不是合法 JSON，无法写入 pi 配置。');
+      throw new HarnessConfigError('JSON 凭据不是合法 JSON，无法写入 pi 配置。');
     }
-    return { auth, settings };
+    if (isModelsJson(parsed)) {
+      validateModelsJson(parsed, model);
+      return { models: parsed, settings };
+    }
+    return { auth: parsed, settings };
   }
 
   const connector = PROVIDER_CONNECTORS[credential.provider];
   if (!connector) {
     throw new HarnessConfigError(
       `provider「${credential.provider}」没有内置接入配置。` +
-        '请把凭据改为 auth_json 格式，或使用已支持的 provider（deepseek、openai）。',
+        '请把凭据改为 auth_json 格式并粘贴完整的 pi models.json，' +
+        '或使用已支持的 provider（deepseek、openai）。',
     );
   }
 
