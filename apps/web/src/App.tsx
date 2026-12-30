@@ -593,10 +593,13 @@ function ProjectPage({ account, projectId }: { account: Account; projectId: stri
               <textarea
                 value={credentialSecret}
                 onChange={(event) => setCredentialSecret(event.target.value)}
-                placeholder="粘贴 API key 原文，或完整的 auth.json 对象"
+                placeholder="粘贴 API key 原文、auth.json，或含 providers 的 pi models.json"
               />
             </label>
-            <p className="hint">以 {'{'} 开头的内容按 auth.json 校验。</p>
+            <p className="hint">
+              含 providers 的完整 pi models.json 会写入 models.json，用于自定义端点；其他
+              {' '}{'{'} 开头的对象按 auth.json 处理。
+            </p>
             <div className="actions">
               <button className="primary" onClick={saveCredential} disabled={busy}>
                 保存凭据

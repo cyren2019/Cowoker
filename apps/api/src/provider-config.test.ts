@@ -81,6 +81,61 @@ describe('buildPiAgentConfig', () => {
     expect(config.settings.defaultProjectTrust).toBe('never');
   });
 
+  it('uses an auth_json credential as models.json when it defines pi providers', () => {
+    const models = {
+      $schema: 'https://pi.dev/schemas/models.schema.json',
+      providers: {
+        tokenplus: {
+          baseUrl: 'https://gateway.example.test/v1',
+          api: 'openai-completions',
+          apiKey: 'sk-test-key',
+          authHeader: true,
+          models: [{ id: 'hy4.1-flash', name: 'hy4.1-flash' }],
+        },
+      },
+    };
+    const config = buildPiAgentConfig({
+      model: parseModelReference('tokenplus/hy4.1-flash'),
+      credential: credential({
+        provider: 'tokenplus',
+        format: 'auth_json',
+        secret: JSON.stringify(models),
+      }),
+    });
+
+    expect(config.auth).toBeUndefined();
+    expect(config.models).toEqual(models);
+    expect(config.settings.defaultProjectTrust).toBe('never');
+  });
+
+  it('rejects a models.json credential missing the selected provider or model', () => {
+    const baseUrl = 'https://gateway.example.test/v1';
+    expect(() =>
+      buildPiAgentConfig({
+        model: parseModelReference('tokenplus/hy4.1-flash'),
+        credential: credential({
+          provider: 'tokenplus',
+          format: 'auth_json',
+          secret: JSON.stringify({
+            providers: { other: { baseUrl, models: [{ id: 'hy4.1-flash' }] } },
+          }),
+        }),
+      }),
+    ).toThrow(/tokenplus/);
+    expect(() =>
+      buildPiAgentConfig({
+        model: parseModelReference('tokenplus/hy4.1-flash'),
+        credential: credential({
+          provider: 'tokenplus',
+          format: 'auth_json',
+          secret: JSON.stringify({
+            providers: { tokenplus: { baseUrl, models: [{ id: 'other-model' }] } },
+          }),
+        }),
+      }),
+    ).toThrow(/hy4\.1-flash/);
+  });
+
   it('rejects an api key for a provider without a built-in connector', () => {
     expect(() =>
       buildPiAgentConfig({
